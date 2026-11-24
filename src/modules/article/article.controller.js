@@ -109,3 +109,14 @@ export const uploadImage = async (req, res, next) => {
     next(error);
   }
 };
+
+export const likeArticle = async (req, res, next) => {
+  try {
+    const { idOrSlug } = req.params;
+    const { action } = req.body || {};
+    const result = await articleService.toggleLikeArticle(idOrSlug, action || 'like');
+    return sendSuccess(res, 'Article like updated successfully', result);
+  } catch (error) {
+    next(error);
+  }
+};

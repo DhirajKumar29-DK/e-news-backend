@@ -689,3 +689,41 @@ export const getHomeArticles = async () => {
     categories
   };
 };
+
+/**
+ * Atomic Increment or Decrement Likes Count for an Article
+ */
+export const toggleLikeArticle = async (idOrSlug, action = 'like') => {
+  const article = await prisma.article.findFirst({
+    where: {
+      OR: [{ id: idOrSlug }, { slug: idOrSlug }],
+      deletedAt: null
+    },
+    select: { id: true, likesCount: true, status: true }
+  });
+
+  if (!article) {
+    throw new AppError('Article not found', 404);
+  }
+
+  let updated;
+  if (action === 'unlike') {
+    if (article.likesCount > 0) {
+      updated = await prisma.article.update({
+        where: { id: article.id },
+        data: { likesCount: { decrement: 1 } },
+        select: { id: true, likesCount: true }
+      });
+    } else {
+      updated = article;
+    }
+  } else {
+    updated = await prisma.article.update({
+      where: { id: article.id },
+      data: { likesCount: { increment: 1 } },
+      select: { id: true, likesCount: true }
+    });
+  }
+
+  return { id: updated.id, likesCount: updated.likesCount };
+};

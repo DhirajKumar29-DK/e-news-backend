@@ -23,6 +23,9 @@ router.get('/', optionalAuthMiddleware(), articleController.getArticles);
 // 6. Single article by ID or unique Slug (Optional auth allows previewing own drafts)
 router.get('/:idOrSlug', optionalAuthMiddleware(), articleController.getArticleByIdOrSlug);
 
+// 6b. Toggle like on an article (Public access, atomic increment/decrement)
+router.post('/:idOrSlug/like', articleController.likeArticle);
+
 // 7. Create new article (Admin or Approved Reporter)
 router.post('/', authMiddleware(['ADMIN', 'SUPER_ADMIN', 'REPORTER']), articleController.createArticle);
 
