@@ -375,7 +375,7 @@ CORE RESPONSIBILITIES:
    - Otherwise (updating existing slot, correcting, rewriting, modifying): Set "actionType": "UPDATE_SLOT".
 
 3. DYNAMIC SLOT GEOMETRY:
-   - Recommend "columnsCount": 1 (for stories <200 words), 2 (for 300-700 words), or 3 (for long stories 800-1200+ words).
+   - Recommend "columnsCount": 1 to 8 based on slot width and story length (e.g. 1-2 for standard slots, 3-4 for main features, 5-8 for broadsheet full-width spreads).
    - Recommend "recommendedHeight" (250 to 1200px) based on word count.
 
 4. STRICT TEMPORAL FRESHNESS (ZERO STALE NEWS):
