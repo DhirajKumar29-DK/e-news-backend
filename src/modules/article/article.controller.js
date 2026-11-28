@@ -110,6 +110,16 @@ export const uploadImage = async (req, res, next) => {
   }
 };
 
+export const getArticleLikes = async (req, res, next) => {
+  try {
+    const { idOrSlug } = req.params;
+    const result = await articleService.getArticleLikes(idOrSlug);
+    return sendSuccess(res, 'Article likes retrieved successfully', result);
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const likeArticle = async (req, res, next) => {
   try {
     const { idOrSlug } = req.params;

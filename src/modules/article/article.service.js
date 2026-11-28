@@ -691,9 +691,9 @@ export const getHomeArticles = async () => {
 };
 
 /**
- * Atomic Increment or Decrement Likes Count for an Article
+ * Lookup minimal article metadata for real-time like read/write operations
  */
-export const toggleLikeArticle = async (idOrSlug, action = 'like') => {
+const findActiveArticleForLikes = async (idOrSlug) => {
   const article = await prisma.article.findFirst({
     where: {
       OR: [{ id: idOrSlug }, { slug: idOrSlug }],
@@ -705,6 +705,23 @@ export const toggleLikeArticle = async (idOrSlug, action = 'like') => {
   if (!article) {
     throw new AppError('Article not found', 404);
   }
+
+  return article;
+};
+
+/**
+ * Lightweight Fetch for Real-Time Likes Count (without altering viewsCount)
+ */
+export const getArticleLikes = async (idOrSlug) => {
+  const article = await findActiveArticleForLikes(idOrSlug);
+  return { id: article.id, likesCount: article.likesCount };
+};
+
+/**
+ * Atomic Increment or Decrement Likes Count for an Article
+ */
+export const toggleLikeArticle = async (idOrSlug, action = 'like') => {
+  const article = await findActiveArticleForLikes(idOrSlug);
 
   let updated;
   if (action === 'unlike') {
