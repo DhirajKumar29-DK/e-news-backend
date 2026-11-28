@@ -11,6 +11,9 @@ router.post('/upload', uploadArticleImage.single('image'), articleController.upl
 // 2. Specially aggregated homepage feed (Hero, Sub-leads, Trending, Category blocks)
 router.get('/home', articleController.getHomeArticles);
 
+// 2b. State-wise aggregated news feed (active states with 4-5 latest articles each)
+router.get('/states-feed', articleController.getStatesFeed);
+
 // 3. Editorial Review Queue (Admin Only) - Must precede /:idOrSlug
 router.get('/review/queue', authMiddleware(['ADMIN', 'SUPER_ADMIN']), articleController.getReviewQueue);
 

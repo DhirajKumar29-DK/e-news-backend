@@ -1,6 +1,7 @@
 import { prisma } from '../../config/db.js';
 import { AppError } from '../../utils/appError.js';
 import { broadcastPushNotification } from '../push/push.service.js';
+import { INDIAN_STATES, normalizeStateSlug, getStateMeta } from '../../constants/indianStates.js';
 
 function triggerArticlePush(article) {
   try {
@@ -78,6 +79,7 @@ export const createArticle = async (data, user = null) => {
     content: data.content,
     category: (data.category || 'national').toLowerCase(),
     subCategory: data.subCategory || null,
+    state: normalizeStateSlug(data.state),
     featuredImage: data.featuredImage || null,
     imageCaption: data.imageCaption || null,
     authorName,
@@ -138,6 +140,7 @@ export const createArticle = async (data, user = null) => {
 export const getArticles = async (query = {}, user = null) => {
   const {
     category,
+    state,
     status,
     search,
     isLeadStory,
@@ -170,6 +173,17 @@ export const getArticles = async (query = {}, user = null) => {
 
   if (category && category !== 'all' && category !== 'latest' && category !== 'latest-news') {
     where.category = category.toLowerCase();
+  }
+
+  if (state && state !== 'all') {
+    if (state === 'any') {
+      where.state = { not: null };
+    } else {
+      const normalizedState = normalizeStateSlug(state);
+      if (normalizedState) {
+        where.state = normalizedState;
+      }
+    }
   }
 
   if (typeof isLeadStory !== 'undefined') {
@@ -354,8 +368,12 @@ export const updateArticle = async (id, data, user = null) => {
   }
 
   // Strict whitelist of recognized Article schema fields
+  if (typeof updateData.state !== 'undefined') {
+    updateData.state = normalizeStateSlug(updateData.state);
+  }
+
   const allowedFields = [
-    'title', 'slug', 'subHeadline', 'content', 'category', 'subCategory',
+    'title', 'slug', 'subHeadline', 'content', 'category', 'subCategory', 'state',
     'featuredImage', 'imageCaption', 'authorName', 'authorAvatar',
     'bulletPoints', 'tags', 'isLeadStory', 'isTrending', 'status',
     'viewsCount', 'likesCount', 'readTimeMinutes', 'publishedAt',
@@ -743,4 +761,65 @@ export const toggleLikeArticle = async (idOrSlug, action = 'like') => {
   }
 
   return { id: updated.id, likesCount: updated.likesCount };
+};
+
+/**
+ * Aggregated State News Feed: returns active states grouped with up to N latest published articles
+ */
+export const getStatesFeed = async (query = {}) => {
+  const limitPerState = Math.min(10, Math.max(1, parseInt(query.limitPerState, 10) || 5));
+
+  const articles = await prisma.article.findMany({
+    where: {
+      deletedAt: null,
+      status: 'PUBLISHED',
+      state: { not: null }
+    },
+    orderBy: { publishedAt: 'desc' },
+    include: {
+      reporter: {
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phone: true,
+          city: true,
+          profileImage: true
+        }
+      }
+    }
+  });
+
+  const grouped = new Map();
+  for (const art of articles) {
+    const stateSlug = normalizeStateSlug(art.state);
+    if (!stateSlug) continue;
+    if (!grouped.has(stateSlug)) {
+      grouped.set(stateSlug, { total: 0, articles: [] });
+    }
+    const bucket = grouped.get(stateSlug);
+    bucket.total += 1;
+    if (bucket.articles.length < limitPerState) {
+      bucket.articles.push(art);
+    }
+  }
+
+  const sections = Array.from(grouped.entries())
+    .map(([slug, bucket]) => {
+      const meta = getStateMeta(slug);
+      return {
+        state: slug,
+        name: meta?.name || slug,
+        hindiName: meta?.hindiName || meta?.name || slug,
+        order: meta?.order ?? 999,
+        total: bucket.total,
+        articles: bucket.articles
+      };
+    })
+    .sort((a, b) => a.order - b.order);
+
+  return {
+    sections,
+    statesCatalog: INDIAN_STATES
+  };
 };

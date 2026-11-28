@@ -33,6 +33,15 @@ export const getHomeArticles = async (req, res, next) => {
   }
 };
 
+export const getStatesFeed = async (req, res, next) => {
+  try {
+    const result = await articleService.getStatesFeed(req.query);
+    return sendSuccess(res, 'States news feed retrieved successfully', result);
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const getArticleByIdOrSlug = async (req, res, next) => {
   try {
     const { idOrSlug } = req.params;

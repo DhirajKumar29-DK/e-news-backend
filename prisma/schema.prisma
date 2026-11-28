@@ -161,6 +161,7 @@ model Article {
   content         String    @db.LongText
   category        String
   subCategory     String?
+  state           String?
   featuredImage   String?   @db.LongText
   imageCaption    String?   @db.Text
   authorName      String    @default("News Desk")
@@ -192,6 +193,7 @@ model Article {
   @@index([category])
   @@index([status])
   @@index([reporterId])
+  @@index([state])
   @@index([deletedAt])
   @@map("articles")
 }
