@@ -22,6 +22,17 @@ function decodeHtmlEntities(str) {
     .replace(/&amp;/g, '&');
 }
 
+function buildBroadsheetPhotoCaptionHtml(caption, widthCss, marginLeftCss) {
+  const clean = String(caption || '').trim();
+  if (!clean) return '';
+  const escaped = clean
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+  return `<div style="width: ${widthCss || '100%'}; margin-left: ${marginLeftCss || '0px'}; margin-top: 2px; height: 18px; line-height: 17px; padding: 1px 2px 0 2px; font-size: 9.5px; font-family: 'Mukta', 'Noto Sans Devanagari', sans-serif; color: #475569; font-style: italic; font-weight: 500; border-bottom: 1px solid #e2e8f0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-sizing: border-box;">${escaped}</div>`;
+}
+
 function sliceHtmlTokens(html) {
   if (!html) return [];
   const tagRegex = /(<[^>]+>|[^\s<]+|\s+)/g;
@@ -263,8 +274,10 @@ function renderSlot(rawS, targetContainer) {
 
   const headerH = headerEl.offsetHeight;
   const availableStoryH = Math.max(20, height - (8 + headerH + 4 + 4));
+  const cleanPhotoCaption = String(rawS.photoCaption || '').trim();
   const hasImage = Boolean(rawS.imageUrl);
-  const photoTotalH = hasImage ? (imgH + 2) : 0;
+  const photoCaptionH = (hasImage && cleanPhotoCaption) ? 20 : 0;
+  const photoTotalH = hasImage ? (imgH + 2 + photoCaptionH) : 0;
   const rawUnderH = availableStoryH - photoTotalH;
   const minRequiredH = lineH * 2; // Need at least 2 full readable lines (~38-44px)
   const underPhotoH = rawUnderH >= minRequiredH ? rawUnderH : 0;
@@ -314,7 +327,12 @@ function renderSlot(rawS, targetContainer) {
     singleColPhoto.style.width = '100%';
     singleColPhoto.style.marginBottom = '2px';
     singleColPhoto.style.flexShrink = '0';
-    singleColPhoto.innerHTML = `<div style="width: ${isTopSpanPhoto ? '100%' : currentImgW + 'px'}; height: ${imgH}px; margin-left: ${isTopSpanPhoto ? '0px' : photoPxX + 'px'}; overflow: hidden; border-radius: 4px; border: 1px solid #cbd5e1; background: #f8fafc;"><img src="${rawS.imageUrl}" style="width: 100%; height: 100%; object-fit: cover; display: block;" /></div>`;
+    const singleCaptionHtml = buildBroadsheetPhotoCaptionHtml(
+      cleanPhotoCaption,
+      isTopSpanPhoto ? '100%' : `${currentImgW}px`,
+      isTopSpanPhoto ? '0px' : `${photoPxX}px`
+    );
+    singleColPhoto.innerHTML = `<div style="width: ${isTopSpanPhoto ? '100%' : currentImgW + 'px'}; height: ${imgH}px; margin-left: ${isTopSpanPhoto ? '0px' : photoPxX + 'px'}; overflow: hidden; border-radius: 4px; border: 1px solid #cbd5e1; background: #f8fafc;"><img src="${rawS.imageUrl}" style="width: 100%; height: 100%; object-fit: cover; display: block;" /></div>${singleCaptionHtml}`;
 
     const textEl = document.createElement('div');
     textEl.className = 'broadsheet-story-text';
@@ -454,11 +472,17 @@ function renderSlot(rawS, targetContainer) {
       }
     }
 
+    const multiCaptionHtml = buildBroadsheetPhotoCaptionHtml(
+      cleanPhotoCaption,
+      imgW < photoSectionW ? `${displayImgW}px` : '100%',
+      imgW < photoSectionW ? `${localPhotoPxX}px` : '0px'
+    );
     const photoBlockHtml = `
       <div style="width: 100%; margin-bottom: 2px; flex-shrink: 0;">
         <div style="width: ${imgW < photoSectionW ? displayImgW + 'px' : '100%'}; height: ${imgH}px; margin-left: ${imgW < photoSectionW ? localPhotoPxX + 'px' : '0px'}; overflow: hidden; border-radius: 4px; border: 1px solid #cbd5e1; background: #f8fafc;">
           <img src="${rawS.imageUrl}" style="width: 100%; height: 100%; object-fit: cover; display: block;" />
         </div>
+        ${multiCaptionHtml}
       </div>
     `;
 
