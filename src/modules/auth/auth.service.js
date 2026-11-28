@@ -98,6 +98,27 @@ export const registerReporter = async (data) => {
     throw new AppError('Aadhaar Card or Press ID document upload is mandatory for registration.', 400);
   }
 
+  if (data.idProofUrl.trim().startsWith('{')) {
+    let parsedDocs = {};
+    try {
+      parsedDocs = JSON.parse(data.idProofUrl);
+    } catch {
+      throw new AppError('Invalid accreditation document payload.', 400);
+    }
+    if (
+      !parsedDocs.pressIdUrl ||
+      !parsedDocs.aadharFrontUrl ||
+      !parsedDocs.aadharBackUrl ||
+      !parsedDocs.panUrl ||
+      !parsedDocs.reporterProofUrl
+    ) {
+      throw new AppError(
+        'Press ID, Aadhaar (Front & Back), PAN Card (Image/PDF), and Ground Reporting Proof are all mandatory.',
+        400
+      );
+    }
+  }
+
   const hashedPassword = await bcrypt.hash(data.password, 10);
 
   let preferredCatsStr = null;
