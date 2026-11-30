@@ -12,6 +12,7 @@ import cricketRoutes from '../modules/cricket/cricket.routes.js';
 import adRoutes from '../modules/ad/ad.routes.js';
 import aiSettingsRoutes from '../modules/aiSettings/aiSettings.routes.js';
 import pushRoutes from '../modules/push/push.routes.js';
+import toolsRoutes from '../modules/tools/tools.routes.js';
 
 const router = Router();
 
@@ -37,5 +38,6 @@ router.use('/cricket', cricketRoutes);
 router.use('/ads', adRoutes);
 router.use('/ai-settings', aiSettingsRoutes);
 router.use('/push', pushRoutes);
+router.use('/tools', toolsRoutes);
 
 export default router;
