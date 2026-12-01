@@ -94,23 +94,42 @@ export const getReviewQueue = async (req, res, next) => {
   }
 };
 
+function resolveUploadedAssetUrl(req, relativeUrl) {
+  if (env.API_BASE_URL) {
+    const clean = env.API_BASE_URL.replace(/\/$/, '').replace(/\/api\/v1$/, '');
+    return `${clean}${relativeUrl}`;
+  }
+  const host = req.get('host');
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
+  return `${protocol}://${host}${relativeUrl}`;
+}
+
 export const uploadImage = async (req, res, next) => {
   try {
     if (!req.file) {
       return sendError(res, 'No image file uploaded', null, 400);
     }
     const relativeUrl = `/uploads/articles/${req.file.filename}`;
-    let imageUrl = relativeUrl;
-    if (env.API_BASE_URL) {
-      const clean = env.API_BASE_URL.replace(/\/$/, '').replace(/\/api\/v1$/, '');
-      imageUrl = `${clean}${relativeUrl}`;
-    } else {
-      const host = req.get('host');
-      const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-      imageUrl = `${protocol}://${host}${relativeUrl}`;
-    }
+    const imageUrl = resolveUploadedAssetUrl(req, relativeUrl);
     return sendSuccess(res, 'Image uploaded successfully', {
       imageUrl,
+      relativeUrl,
+      filename: req.file.filename
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const uploadVideo = async (req, res, next) => {
+  try {
+    if (!req.file) {
+      return sendError(res, 'No video file uploaded', null, 400);
+    }
+    const relativeUrl = `/uploads/videos/${req.file.filename}`;
+    const videoUrl = resolveUploadedAssetUrl(req, relativeUrl);
+    return sendSuccess(res, 'Video clip uploaded successfully', {
+      videoUrl,
       relativeUrl,
       filename: req.file.filename
     });

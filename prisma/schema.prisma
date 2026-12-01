@@ -163,6 +163,7 @@ model Article {
   subCategory     String?
   state           String?
   featuredImage   String?   @db.LongText
+  featuredVideo   String?   @db.LongText
   imageCaption    String?   @db.Text
   authorName      String    @default("News Desk")
   authorAvatar    String?

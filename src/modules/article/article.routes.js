@@ -1,12 +1,15 @@
 import { Router } from 'express';
 import * as articleController from './article.controller.js';
-import { uploadArticleImage } from '../../middleware/upload.middleware.js';
+import { uploadArticleImage, uploadVideoFile } from '../../middleware/upload.middleware.js';
 import { authMiddleware, optionalAuthMiddleware } from '../../middleware/auth.middleware.js';
 
 const router = Router();
 
 // 1. Image File Upload Endpoint (Multer)
 router.post('/upload', uploadArticleImage.single('image'), articleController.uploadImage);
+
+// 1b. Exclusive Article Video Clip Upload Endpoint (Multer - MP4, WebM, MOV)
+router.post('/upload-video', authMiddleware(['ADMIN', 'SUPER_ADMIN', 'REPORTER']), uploadVideoFile.single('video'), articleController.uploadVideo);
 
 // 2. Specially aggregated homepage feed (Hero, Sub-leads, Trending, Category blocks)
 router.get('/home', articleController.getHomeArticles);

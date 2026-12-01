@@ -81,6 +81,7 @@ export const createArticle = async (data, user = null) => {
     subCategory: data.subCategory || null,
     state: normalizeStateSlug(data.state),
     featuredImage: data.featuredImage || null,
+    featuredVideo: data.featuredVideo || null,
     imageCaption: data.imageCaption || null,
     authorName,
     authorAvatar: data.authorAvatar || null,
@@ -374,7 +375,7 @@ export const updateArticle = async (id, data, user = null) => {
 
   const allowedFields = [
     'title', 'slug', 'subHeadline', 'content', 'category', 'subCategory', 'state',
-    'featuredImage', 'imageCaption', 'authorName', 'authorAvatar',
+    'featuredImage', 'featuredVideo', 'imageCaption', 'authorName', 'authorAvatar',
     'bulletPoints', 'tags', 'isLeadStory', 'isTrending', 'status',
     'viewsCount', 'likesCount', 'readTimeMinutes', 'publishedAt',
     'metaTitle', 'metaDescription', 'metaKeywords', 'canonicalUrl', 'isIndexed',
