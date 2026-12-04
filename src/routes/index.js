@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { getCacheStats } from '../config/cache.js';
 import authRoutes from '../modules/auth/auth.routes.js';
 import reporterRoutes from '../modules/reporter/reporter.routes.js';
 import editionRoutes from '../modules/edition/edition.routes.js';
@@ -20,7 +21,8 @@ const router = Router();
 router.get('/health', (req, res) => {
   res.json({
     status: 'online',
-    message: 'Backend server is running cleanly.'
+    message: 'Backend server is running cleanly.',
+    cache: getCacheStats()
   });
 });
 

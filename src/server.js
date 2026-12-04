@@ -1,10 +1,12 @@
 import app from './app.js';
 import { env } from './config/env.js';
 import { connectDB } from './config/db.js';
+import { connectCache } from './config/cache.js';
 
 const startServer = async () => {
-  // Connect to Database
+  // Connect to Database & Cache
   await connectDB();
+  await connectCache();
 
   const server = app.listen(env.PORT, () => {
     console.log(`🚀 Server running in ${env.NODE_ENV} mode on port ${env.PORT}`);

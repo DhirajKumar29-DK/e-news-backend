@@ -1,4 +1,5 @@
 import { prisma } from '../../config/db.js';
+import { cacheWrap, invalidateCacheNamespace } from '../../config/cache.js';
 import { sendAdApprovalEmail, sendAdRejectionEmail } from '../../services/email.service.js';
 
 export const adService = {
@@ -10,23 +11,26 @@ export const adService = {
    */
   async getPublicAdBySlot(slot) {
     if (!slot) return null;
-    const now = new Date();
+    const slotKey = slot.toUpperCase();
 
-    const ad = await prisma.advertisement.findFirst({
-      where: {
-        slot: slot.toUpperCase(),
-        isActive: true,
-        approvalStatus: { in: ['ACTIVE', 'APPROVED'] },
-        OR: [
-          { startDate: null, endDate: null },
-          { startDate: { lte: now }, endDate: null },
-          { startDate: null, endDate: { gte: now } },
-          { startDate: { lte: now }, endDate: { gte: now } }
-        ]
-      },
-      orderBy: {
-        updatedAt: 'desc'
-      }
+    const ad = await cacheWrap('ads', `slot:${slotKey}`, 60, async () => {
+      const now = new Date();
+      return prisma.advertisement.findFirst({
+        where: {
+          slot: slotKey,
+          isActive: true,
+          approvalStatus: { in: ['ACTIVE', 'APPROVED'] },
+          OR: [
+            { startDate: null, endDate: null },
+            { startDate: { lte: now }, endDate: null },
+            { startDate: null, endDate: { gte: now } },
+            { startDate: { lte: now }, endDate: { gte: now } }
+          ]
+        },
+        orderBy: {
+          updatedAt: 'desc'
+        }
+      });
     });
 
     if (ad) {
@@ -197,6 +201,7 @@ export const adService = {
     sendAdApprovalEmail(updated).catch(err => {
       console.error('[AdService] Failed to send approval email:', err.message);
     });
+    await invalidateCacheNamespace('ads');
 
     return updated;
   },
@@ -222,6 +227,7 @@ export const adService = {
     sendAdRejectionEmail(updated, reason).catch(err => {
       console.error('[AdService] Failed to send rejection email:', err.message);
     });
+    await invalidateCacheNamespace('ads');
 
     return updated;
   },
@@ -270,7 +276,7 @@ export const adService = {
    * Admin: Create new ad
    */
   async createAd(data) {
-    return prisma.advertisement.create({
+    const created = await prisma.advertisement.create({
       data: {
         title: data.title,
         slot: (data.slot || 'HOMEPAGE_TOP').toUpperCase(),
@@ -284,6 +290,8 @@ export const adService = {
         approvalStatus: 'ACTIVE'
       }
     });
+    await invalidateCacheNamespace('ads');
+    return created;
   },
 
   /**
@@ -302,19 +310,23 @@ export const adService = {
     if (data.isActive !== undefined) updateData.isActive = Boolean(data.isActive);
     if (data.approvalStatus !== undefined) updateData.approvalStatus = data.approvalStatus;
 
-    return prisma.advertisement.update({
+    const updated = await prisma.advertisement.update({
       where: { id },
       data: updateData
     });
+    await invalidateCacheNamespace('ads');
+    return updated;
   },
 
   /**
    * Admin: Delete ad
    */
   async deleteAd(id) {
-    return prisma.advertisement.delete({
+    const deleted = await prisma.advertisement.delete({
       where: { id }
     });
+    await invalidateCacheNamespace('ads');
+    return deleted;
   },
 
   /**

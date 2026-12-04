@@ -1,7 +1,14 @@
 import { prisma } from '../../config/db.js';
 import { AppError } from '../../utils/appError.js';
+import { cacheWrap, invalidateCacheNamespace } from '../../config/cache.js';
 import { broadcastPushNotification } from '../push/push.service.js';
 import { INDIAN_STATES, normalizeStateSlug, getStateMeta } from '../../constants/indianStates.js';
+
+async function clearArticleCacheIfPublic(prevStatus, nextStatus) {
+  if (prevStatus === 'PUBLISHED' || nextStatus === 'PUBLISHED') {
+    await invalidateCacheNamespace('articles');
+  }
+}
 
 function triggerArticlePush(article) {
   try {
@@ -118,6 +125,7 @@ export const createArticle = async (data, user = null) => {
     if (Boolean(data.sendNotification ?? data.sendPushNotification) && created.status === 'PUBLISHED') {
       triggerArticlePush(created);
     }
+    await clearArticleCacheIfPublic(null, created.status);
     return created;
   } catch (err) {
     if (err.message && (err.message.includes("isIndexed") || err.message.includes("metaTitle") || err.message.includes("Unknown argument") || err.message.includes("Unknown column"))) {
@@ -132,6 +140,7 @@ export const createArticle = async (data, user = null) => {
       if (Boolean(data.sendNotification ?? data.sendPushNotification) && created.status === 'PUBLISHED') {
         triggerArticlePush(created);
       }
+      await clearArticleCacheIfPublic(null, created.status);
       return created;
     }
     throw err;
@@ -207,14 +216,72 @@ export const getArticles = async (query = {}, user = null) => {
   const take = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
   const skip = (pageNum - 1) * take;
 
-  const [total, articles] = await Promise.all([
-    prisma.article.count({ where }),
-    prisma.article.findMany({
-      where,
-      skip,
-      take,
-      orderBy: {
-        [sortBy]: sortOrder
+  const executeQuery = async () => {
+    const [total, articles] = await Promise.all([
+      prisma.article.count({ where }),
+      prisma.article.findMany({
+        where,
+        skip,
+        take,
+        orderBy: {
+          [sortBy]: sortOrder
+        },
+        include: {
+          reporter: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              phone: true,
+              city: true,
+              profileImage: true
+            }
+          }
+        }
+      })
+    ]);
+
+    return {
+      articles,
+      pagination: {
+        total,
+        page: pageNum,
+        limit: take,
+        totalPages: Math.ceil(total / take)
+      }
+    };
+  };
+
+  const isPublicCacheable =
+    !user &&
+    (!status || status === 'PUBLISHED') &&
+    reviewQueue !== 'true' &&
+    !reporterId;
+
+  if (isPublicCacheable) {
+    const cacheKey = `list:${JSON.stringify({
+      category: category || '',
+      state: state || '',
+      search: search?.trim() || '',
+      isLeadStory: String(isLeadStory ?? ''),
+      isTrending: String(isTrending ?? ''),
+      page: pageNum,
+      limit: take,
+      sortBy,
+      sortOrder
+    })}`;
+    return cacheWrap('articles', cacheKey, 45, executeQuery);
+  }
+
+  return executeQuery();
+};
+
+export const getArticleByIdOrSlug = async (idOrSlug, user = null) => {
+  const fetchArticle = async () =>
+    prisma.article.findFirst({
+      where: {
+        deletedAt: null,
+        OR: [{ id: idOrSlug }, { slug: idOrSlug }]
       },
       include: {
         reporter: {
@@ -224,47 +291,22 @@ export const getArticles = async (query = {}, user = null) => {
             email: true,
             phone: true,
             city: true,
-            profileImage: true
+            profileImage: true,
+            idProofUrl: true
           }
         }
       }
-    })
-  ]);
+    });
 
-  return {
-    articles,
-    pagination: {
-      total,
-      page: pageNum,
-      limit: take,
-      totalPages: Math.ceil(total / take)
-    }
-  };
-};
-
-export const getArticleByIdOrSlug = async (idOrSlug, user = null) => {
-  const article = await prisma.article.findFirst({
-    where: {
-      deletedAt: null,
-      OR: [
-        { id: idOrSlug },
-        { slug: idOrSlug }
-      ]
-    },
-    include: {
-      reporter: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phone: true,
-          city: true,
-          profileImage: true,
-          idProofUrl: true
-        }
-      }
-    }
-  });
+  const article = !user
+    ? await cacheWrap(
+        'articles',
+        `item:${idOrSlug}`,
+        90,
+        fetchArticle,
+        (found) => Boolean(found && found.status === 'PUBLISHED')
+      )
+    : await fetchArticle();
 
   if (!article) return null;
 
@@ -408,6 +450,7 @@ export const updateArticle = async (id, data, user = null) => {
     if (Boolean(data.sendNotification ?? data.sendPushNotification) && updated.status === 'PUBLISHED') {
       triggerArticlePush(updated);
     }
+    await clearArticleCacheIfPublic(article.status, updated.status);
     return updated;
   } catch (err) {
     if (err.message && (err.message.includes("isIndexed") || err.message.includes("metaTitle") || err.message.includes("Unknown argument") || err.message.includes("Unknown column"))) {
@@ -424,6 +467,7 @@ export const updateArticle = async (id, data, user = null) => {
       if (Boolean(data.sendNotification ?? data.sendPushNotification) && updated.status === 'PUBLISHED') {
         triggerArticlePush(updated);
       }
+      await clearArticleCacheIfPublic(article.status, updated.status);
       return updated;
     }
     throw err;
@@ -512,6 +556,7 @@ export const reviewArticle = async (id, reviewData, adminUser) => {
   if (Boolean(reviewData.sendNotification ?? reviewData.sendPushNotification) && updated.status === 'PUBLISHED') {
     triggerArticlePush(updated);
   }
+  await clearArticleCacheIfPublic(article.status, updated.status);
 
   return updated;
 };
@@ -592,76 +637,79 @@ export const deleteArticle = async (id, user = null) => {
   }
 
   // Soft Delete: update deletedAt timestamp
-  return await prisma.article.update({
+  const deleted = await prisma.article.update({
     where: { id },
     data: {
       deletedAt: new Date()
     }
   });
+  await clearArticleCacheIfPublic(article.status, null);
+  return deleted;
 };
 
 export const getHomeArticles = async () => {
-  const baseWhere = {
-    deletedAt: null,
-    status: 'PUBLISHED'
-  };
+  return cacheWrap('articles', 'home', 60, async () => {
+    const baseWhere = {
+      deletedAt: null,
+      status: 'PUBLISHED'
+    };
 
-  let leadStory = await prisma.article.findFirst({
-    where: { ...baseWhere, isLeadStory: true },
-    orderBy: { publishedAt: 'desc' }
-  });
-
-  if (!leadStory) {
-    leadStory = await prisma.article.findFirst({
-      where: baseWhere,
+    let leadStory = await prisma.article.findFirst({
+      where: { ...baseWhere, isLeadStory: true },
       orderBy: { publishedAt: 'desc' }
     });
-  }
 
-  const excludeId = leadStory?.id ? [leadStory.id] : [];
+    if (!leadStory) {
+      leadStory = await prisma.article.findFirst({
+        where: baseWhere,
+        orderBy: { publishedAt: 'desc' }
+      });
+    }
 
-  const subLeads = await prisma.article.findMany({
-    where: {
-      ...baseWhere,
-      id: { notIn: excludeId }
-    },
-    take: 4,
-    orderBy: { publishedAt: 'desc' }
-  });
+    const excludeId = leadStory?.id ? [leadStory.id] : [];
 
-  // 1. Fetch Top News (Trending)
-  const trending = await prisma.article.findMany({
-    where: {
-      ...baseWhere,
-      isTrending: true
-    },
-    take: 5,
-    orderBy: { publishedAt: 'desc' }
-  });
-
-  let trendingList = trending;
-  if (trendingList.length < 5) {
-    const trendingIds = trendingList.map(t => t.id);
-    const extra = await prisma.article.findMany({
+    const subLeads = await prisma.article.findMany({
       where: {
         ...baseWhere,
-        id: { notIn: trendingIds }
+        id: { notIn: excludeId }
       },
-      take: 5 - trendingList.length,
-      orderBy: { viewsCount: 'desc' }
+      take: 4,
+      orderBy: { publishedAt: 'desc' }
     });
-    trendingList = [...trendingList, ...extra];
-  }
 
-  // 2. Fetch Quick Highlights: MUST NOT be in Top News (Zero Duplicates Guarantee)
-  const topNewsIds = trendingList.map(t => t.id);
-  const excludedFromHighlights = [
-    ...excludeId,
-    ...subLeads.map(s => s.id),
-    ...topNewsIds
-  ];
+    // 1. Fetch Top News (Trending)
+    const trending = await prisma.article.findMany({
+      where: {
+        ...baseWhere,
+        isTrending: true
+      },
+      take: 5,
+      orderBy: { publishedAt: 'desc' }
+    });
 
-  let quickHighlights = await prisma.article.findMany({
+    let trendingList = trending;
+    if (trendingList.length < 5) {
+      const trendingIds = trendingList.map(t => t.id);
+      const extra = await prisma.article.findMany({
+        where: {
+          ...baseWhere,
+          id: { notIn: trendingIds }
+        },
+        take: 5 - trendingList.length,
+        orderBy: { viewsCount: 'desc' }
+      });
+      trendingList = [...trendingList, ...extra];
+    }
+
+    // 2. Fetch Quick Highlights: MUST NOT be in Top News (Zero Duplicates Guarantee)
+    const topNewsIds = trendingList.map(t => t.id);
+    const excludedFromHighlights = [
+      ...excludeId,
+      ...subLeads.map(s => s.id),
+      ...topNewsIds
+    ];
+
+    let quickHighlights = await prisma.article.findMany({
       where: {
         ...baseWhere,
         tags: { contains: 'quick_highlight' }
@@ -686,27 +734,28 @@ export const getHomeArticles = async () => {
       quickHighlights = [...quickHighlights, ...extra];
     }
 
-  const categoryKeys = ['entertainment', 'world', 'explainer', 'lifestyle', 'auto', 'tech', 'education', 'business', 'fashion', 'cricket', 'sports', 'national', 'india'];
-  const categories = {};
+    const categoryKeys = ['entertainment', 'world', 'explainer', 'lifestyle', 'auto', 'tech', 'education', 'business', 'fashion', 'cricket', 'sports', 'national', 'india'];
+    const categories = {};
 
-  await Promise.all(categoryKeys.map(async (cat) => {
-    categories[cat] = await prisma.article.findMany({
-      where: {
-        ...baseWhere,
-        category: cat
-      },
-      take: 4,
-      orderBy: { publishedAt: 'desc' }
-    });
-  }));
+    await Promise.all(categoryKeys.map(async (cat) => {
+      categories[cat] = await prisma.article.findMany({
+        where: {
+          ...baseWhere,
+          category: cat
+        },
+        take: 4,
+        orderBy: { publishedAt: 'desc' }
+      });
+    }));
 
-  return {
-    leadStory,
-    subLeads,
-    quickHighlights,
-    trending: trendingList,
-    categories
-  };
+    return {
+      leadStory,
+      subLeads,
+      quickHighlights,
+      trending: trendingList,
+      categories
+    };
+  });
 };
 
 /**
@@ -770,57 +819,59 @@ export const toggleLikeArticle = async (idOrSlug, action = 'like') => {
 export const getStatesFeed = async (query = {}) => {
   const limitPerState = Math.min(10, Math.max(1, parseInt(query.limitPerState, 10) || 5));
 
-  const articles = await prisma.article.findMany({
-    where: {
-      deletedAt: null,
-      status: 'PUBLISHED',
-      state: { not: null }
-    },
-    orderBy: { publishedAt: 'desc' },
-    include: {
-      reporter: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phone: true,
-          city: true,
-          profileImage: true
+  return cacheWrap('articles', `states:${limitPerState}`, 60, async () => {
+    const articles = await prisma.article.findMany({
+      where: {
+        deletedAt: null,
+        status: 'PUBLISHED',
+        state: { not: null }
+      },
+      orderBy: { publishedAt: 'desc' },
+      include: {
+        reporter: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            city: true,
+            profileImage: true
+          }
         }
       }
+    });
+
+    const grouped = new Map();
+    for (const art of articles) {
+      const stateSlug = normalizeStateSlug(art.state);
+      if (!stateSlug) continue;
+      if (!grouped.has(stateSlug)) {
+        grouped.set(stateSlug, { total: 0, articles: [] });
+      }
+      const bucket = grouped.get(stateSlug);
+      bucket.total += 1;
+      if (bucket.articles.length < limitPerState) {
+        bucket.articles.push(art);
+      }
     }
+
+    const sections = Array.from(grouped.entries())
+      .map(([slug, bucket]) => {
+        const meta = getStateMeta(slug);
+        return {
+          state: slug,
+          name: meta?.name || slug,
+          hindiName: meta?.hindiName || meta?.name || slug,
+          order: meta?.order ?? 999,
+          total: bucket.total,
+          articles: bucket.articles
+        };
+      })
+      .sort((a, b) => a.order - b.order);
+
+    return {
+      sections,
+      statesCatalog: INDIAN_STATES
+    };
   });
-
-  const grouped = new Map();
-  for (const art of articles) {
-    const stateSlug = normalizeStateSlug(art.state);
-    if (!stateSlug) continue;
-    if (!grouped.has(stateSlug)) {
-      grouped.set(stateSlug, { total: 0, articles: [] });
-    }
-    const bucket = grouped.get(stateSlug);
-    bucket.total += 1;
-    if (bucket.articles.length < limitPerState) {
-      bucket.articles.push(art);
-    }
-  }
-
-  const sections = Array.from(grouped.entries())
-    .map(([slug, bucket]) => {
-      const meta = getStateMeta(slug);
-      return {
-        state: slug,
-        name: meta?.name || slug,
-        hindiName: meta?.hindiName || meta?.name || slug,
-        order: meta?.order ?? 999,
-        total: bucket.total,
-        articles: bucket.articles
-      };
-    })
-    .sort((a, b) => a.order - b.order);
-
-  return {
-    sections,
-    statesCatalog: INDIAN_STATES
-  };
 };

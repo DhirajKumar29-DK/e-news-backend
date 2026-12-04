@@ -1,4 +1,5 @@
 import { prisma } from '../../config/db.js';
+import { cacheWrap, invalidateCacheNamespace } from '../../config/cache.js';
 
 export const DEFAULT_CATEGORIES = [
   { "name": "Latest News", "slug": "latest", "order": 1, "isActive": true },
@@ -19,27 +20,29 @@ export const DEFAULT_CATEGORIES = [
 
 export async function getAllCategories(includeInactive = false) {
   try {
-    const where = includeInactive ? {} : { isActive: true };
-    let list = await prisma.category.findMany({
-      where,
-      orderBy: [{ order: 'asc' }, { createdAt: 'asc' }]
-    });
-
-    if (list.length === 0) {
-      for (const cat of DEFAULT_CATEGORIES) {
-        await prisma.category.upsert({
-          where: { slug: cat.slug },
-          update: {},
-          create: cat
-        });
-      }
-      list = await prisma.category.findMany({
+    return await cacheWrap('categories', includeInactive ? 'all' : 'active', 300, async () => {
+      const where = includeInactive ? {} : { isActive: true };
+      let list = await prisma.category.findMany({
         where,
         orderBy: [{ order: 'asc' }, { createdAt: 'asc' }]
       });
-    }
 
-    return list;
+      if (list.length === 0) {
+        for (const cat of DEFAULT_CATEGORIES) {
+          await prisma.category.upsert({
+            where: { slug: cat.slug },
+            update: {},
+            create: cat
+          });
+        }
+        list = await prisma.category.findMany({
+          where,
+          orderBy: [{ order: 'asc' }, { createdAt: 'asc' }]
+        });
+      }
+
+      return list;
+    });
   } catch (err) {
     console.error('Failed to get categories from DB:', err.message);
     return DEFAULT_CATEGORIES.map((c, i) => ({ id: 'cat-' + c.slug, ...c }));
@@ -83,7 +86,9 @@ export async function createCategory(data) {
     });
   }
 
-  return await prisma.category.findUnique({ where: { id: newCat.id } });
+  const created = await prisma.category.findUnique({ where: { id: newCat.id } });
+  await invalidateCacheNamespace('categories');
+  return created;
 }
 
 export async function updateCategory(id, data) {
@@ -129,12 +134,15 @@ export async function updateCategory(id, data) {
         where: { category: current.slug },
         data: { category: data.slug.trim() }
       });
+      await invalidateCacheNamespace('articles');
     } catch (syncErr) {
       console.warn('Article category sync error:', syncErr.message);
     }
   }
 
-  return await prisma.category.findUnique({ where: { id } });
+  const updated = await prisma.category.findUnique({ where: { id } });
+  await invalidateCacheNamespace('categories');
+  return updated;
 }
 
 export async function reorderCategories(orderedIds) {
@@ -145,6 +153,7 @@ export async function reorderCategories(orderedIds) {
       data: { order: i + 1 }
     });
   }
+  await invalidateCacheNamespace('categories');
   return await getAllCategories(true);
 }
 
@@ -163,4 +172,5 @@ export async function deleteCategory(id) {
       data: { order: i + 1 }
     });
   }
+  await invalidateCacheNamespace('categories');
 }

@@ -1,4 +1,5 @@
 import { prisma } from '../../config/db.js';
+import { cacheWrap, invalidateCacheNamespace } from '../../config/cache.js';
 import { broadcastPushNotification } from '../push/push.service.js';
 
 function triggerVideoPush(video) {
@@ -93,6 +94,9 @@ export const createVideo = async (data) => {
   if (Boolean(data.sendNotification ?? data.sendPushNotification) && created.status === 'PUBLISHED') {
     triggerVideoPush(created);
   }
+  if (created.status === 'PUBLISHED') {
+    await invalidateCacheNamespace('videos');
+  }
 
   return created;
 };
@@ -136,25 +140,43 @@ export const getVideos = async (query = {}) => {
   const sortBy = query.sortBy || 'publishedAt';
   const sortOrder = query.sortOrder === 'asc' ? 'asc' : 'desc';
 
-  const [total, videos] = await Promise.all([
-    prisma.video.count({ where }),
-    prisma.video.findMany({
-      where,
-      skip,
-      take: limit,
-      orderBy: { [sortBy]: sortOrder }
-    })
-  ]);
+  const executeQuery = async () => {
+    const [total, videos] = await Promise.all([
+      prisma.video.count({ where }),
+      prisma.video.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { [sortBy]: sortOrder }
+      })
+    ]);
 
-  return {
-    videos,
-    pagination: {
-      total,
+    return {
+      videos,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit)
+      }
+    };
+  };
+
+  if (where.status === 'PUBLISHED') {
+    const key = `list:${JSON.stringify({
+      category: where.category || '',
+      isTrending: String(query.isTrending ?? ''),
+      isFeaturedHero: String(query.isFeaturedHero ?? ''),
+      search: query.search?.trim() || '',
       page,
       limit,
-      totalPages: Math.ceil(total / limit)
-    }
-  };
+      sortBy,
+      sortOrder
+    })}`;
+    return cacheWrap('videos', key, 60, executeQuery);
+  }
+
+  return executeQuery();
 };
 
 export const getVideoByIdOrSlug = async (idOrSlug) => {
@@ -214,15 +236,18 @@ export const updateVideo = async (id, data) => {
   if (Boolean(data.sendNotification ?? data.sendPushNotification) && updated.status === 'PUBLISHED') {
     triggerVideoPush(updated);
   }
+  await invalidateCacheNamespace('videos');
 
   return updated;
 };
 
 export const deleteVideo = async (id) => {
-  return await prisma.video.update({
+  const deleted = await prisma.video.update({
     where: { id },
     data: { deletedAt: new Date() }
   });
+  await invalidateCacheNamespace('videos');
+  return deleted;
 };
 
 export const incrementViews = async (id) => {
@@ -233,46 +258,48 @@ export const incrementViews = async (id) => {
 };
 
 export const getFeaturedAndTrendingVideos = async () => {
-  // 1. Lead / Hero / Cover video: Pick explicit admin hero (isFeaturedHero: true) first, fallback to latest published
-  let leadHero = await prisma.video.findFirst({
-    where: { deletedAt: null, status: 'PUBLISHED', isFeaturedHero: true },
-    orderBy: { publishedAt: 'desc' }
-  });
-
-  if (!leadHero) {
-    leadHero = await prisma.video.findFirst({
-      where: { deletedAt: null, status: 'PUBLISHED' },
+  return cacheWrap('videos', 'featured-trending', 60, async () => {
+    // 1. Lead / Hero / Cover video: Pick explicit admin hero (isFeaturedHero: true) first, fallback to latest published
+    let leadHero = await prisma.video.findFirst({
+      where: { deletedAt: null, status: 'PUBLISHED', isFeaturedHero: true },
       orderBy: { publishedAt: 'desc' }
     });
-  }
 
-  // 2. Playlist / Trending videos (trending videos or latest published, excluding lead hero)
-  const heroId = leadHero ? leadHero.id : undefined;
-  const trending = await prisma.video.findMany({
-    where: {
-      deletedAt: null,
-      status: 'PUBLISHED',
-      ...(heroId ? { id: { not: heroId } } : {})
-    },
-    take: 5,
-    orderBy: [
-      { isTrending: 'desc' },
-      { publishedAt: 'desc' }
-    ]
+    if (!leadHero) {
+      leadHero = await prisma.video.findFirst({
+        where: { deletedAt: null, status: 'PUBLISHED' },
+        orderBy: { publishedAt: 'desc' }
+      });
+    }
+
+    // 2. Playlist / Trending videos (trending videos or latest published, excluding lead hero)
+    const heroId = leadHero ? leadHero.id : undefined;
+    const trending = await prisma.video.findMany({
+      where: {
+        deletedAt: null,
+        status: 'PUBLISHED',
+        ...(heroId ? { id: { not: heroId } } : {})
+      },
+      take: 5,
+      orderBy: [
+        { isTrending: 'desc' },
+        { publishedAt: 'desc' }
+      ]
+    });
+
+    // 3. Recent 12 Videos
+    const recent = await prisma.video.findMany({
+      where: { deletedAt: null, status: 'PUBLISHED' },
+      take: 12,
+      orderBy: { publishedAt: 'desc' }
+    });
+
+    return {
+      featuredHero: leadHero,
+      heroVideo: leadHero,
+      trending,
+      trendingVideos: trending,
+      recent
+    };
   });
-
-  // 3. Recent 12 Videos
-  const recent = await prisma.video.findMany({
-    where: { deletedAt: null, status: 'PUBLISHED' },
-    take: 12,
-    orderBy: { publishedAt: 'desc' }
-  });
-
-  return {
-    featuredHero: leadHero,
-    heroVideo: leadHero,
-    trending,
-    trendingVideos: trending,
-    recent
-  };
 };
