@@ -1,4 +1,5 @@
 import express from 'express';
+import compression from 'compression';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
@@ -10,6 +11,7 @@ import { errorHandler } from './middleware/error.middleware.js';
 import { sendError } from './utils/response.js';
 
 const app = express();
+app.use(compression());
 
 // Security & Utility Middlewares (Allow cross-origin iframe embedding)
 app.use(

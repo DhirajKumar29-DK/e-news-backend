@@ -1,8 +1,43 @@
 import { prisma } from '../../config/db.js';
 import { AppError } from '../../utils/appError.js';
 import { cacheWrap, invalidateCacheNamespace } from '../../config/cache.js';
+import { getAllCategories } from '../category/category.service.js';
 import { broadcastPushNotification } from '../push/push.service.js';
 import { INDIAN_STATES, normalizeStateSlug, getStateMeta } from '../../constants/indianStates.js';
+
+const ARTICLE_CARD_SELECT = {
+  id: true,
+  title: true,
+  slug: true,
+  subHeadline: true,
+  category: true,
+  subCategory: true,
+  state: true,
+  featuredImage: true,
+  featuredVideo: true,
+  imageCaption: true,
+  authorName: true,
+  authorAvatar: true,
+  bulletPoints: true,
+  tags: true,
+  isLeadStory: true,
+  isTrending: true,
+  status: true,
+  viewsCount: true,
+  likesCount: true,
+  readTimeMinutes: true,
+  publishedAt: true,
+  createdAt: true,
+  updatedAt: true,
+  reporterId: true
+};
+
+const PUBLIC_REPORTER_SELECT = {
+  id: true,
+  name: true,
+  city: true,
+  profileImage: true
+};
 
 async function clearArticleCacheIfPublic(prevStatus, nextStatus) {
   if (prevStatus === 'PUBLISHED' || nextStatus === 'PUBLISHED') {
@@ -216,29 +251,47 @@ export const getArticles = async (query = {}, user = null) => {
   const take = Math.min(100, Math.max(1, parseInt(limit, 10) || 10));
   const skip = (pageNum - 1) * take;
 
+  const isPublicCacheable =
+    !user &&
+    (!status || status === 'PUBLISHED') &&
+    reviewQueue !== 'true' &&
+    !reporterId;
+
   const executeQuery = async () => {
-    const [total, articles] = await Promise.all([
-      prisma.article.count({ where }),
-      prisma.article.findMany({
-        where,
-        skip,
-        take,
-        orderBy: {
-          [sortBy]: sortOrder
-        },
-        include: {
-          reporter: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              phone: true,
-              city: true,
-              profileImage: true
-            }
+    const queryOptions = {
+      where,
+      skip,
+      take,
+      orderBy: {
+        [sortBy]: sortOrder
+      }
+    };
+
+    if (isPublicCacheable) {
+      queryOptions.select = {
+        ...ARTICLE_CARD_SELECT,
+        reporter: {
+          select: PUBLIC_REPORTER_SELECT
+        }
+      };
+    } else {
+      queryOptions.include = {
+        reporter: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            city: true,
+            profileImage: true
           }
         }
-      })
+      };
+    }
+
+    const [total, articles] = await Promise.all([
+      prisma.article.count({ where }),
+      prisma.article.findMany(queryOptions)
     ]);
 
     return {
@@ -251,12 +304,6 @@ export const getArticles = async (query = {}, user = null) => {
       }
     };
   };
-
-  const isPublicCacheable =
-    !user &&
-    (!status || status === 'PUBLISHED') &&
-    reviewQueue !== 'true' &&
-    !reporterId;
 
   if (isPublicCacheable) {
     const cacheKey = `list:${JSON.stringify({
@@ -648,112 +695,113 @@ export const deleteArticle = async (id, user = null) => {
 };
 
 export const getHomeArticles = async () => {
-  return cacheWrap('articles', 'home', 60, async () => {
+  return cacheWrap('articles', 'home:v2', 60, async () => {
     const baseWhere = {
       deletedAt: null,
       status: 'PUBLISHED'
     };
 
-    let leadStory = await prisma.article.findFirst({
-      where: { ...baseWhere, isLeadStory: true },
-      orderBy: { publishedAt: 'desc' }
-    });
-
-    if (!leadStory) {
-      leadStory = await prisma.article.findFirst({
-        where: baseWhere,
-        orderBy: { publishedAt: 'desc' }
-      });
-    }
-
-    const excludeId = leadStory?.id ? [leadStory.id] : [];
-
-    const subLeads = await prisma.article.findMany({
-      where: {
-        ...baseWhere,
-        id: { notIn: excludeId }
-      },
-      take: 4,
-      orderBy: { publishedAt: 'desc' }
-    });
-
-    // 1. Fetch Top News (Trending)
-    const trending = await prisma.article.findMany({
-      where: {
-        ...baseWhere,
-        isTrending: true
-      },
-      take: 5,
-      orderBy: { publishedAt: 'desc' }
-    });
-
-    let trendingList = trending;
-    if (trendingList.length < 5) {
-      const trendingIds = trendingList.map(t => t.id);
-      const extra = await prisma.article.findMany({
-        where: {
-          ...baseWhere,
-          id: { notIn: trendingIds }
-        },
-        take: 5 - trendingList.length,
-        orderBy: { viewsCount: 'desc' }
-      });
-      trendingList = [...trendingList, ...extra];
-    }
-
-    // 2. Fetch Quick Highlights: MUST NOT be in Top News (Zero Duplicates Guarantee)
-    const topNewsIds = trendingList.map(t => t.id);
-    const excludedFromHighlights = [
-      ...excludeId,
-      ...subLeads.map(s => s.id),
-      ...topNewsIds
+    const defaultCategoryKeys = [
+      'entertainment', 'world', 'explainer', 'lifestyle', 'auto', 'tech',
+      'education', 'business', 'fashion', 'cricket', 'sports', 'national', 'india'
     ];
 
-    let quickHighlights = await prisma.article.findMany({
-      where: {
-        ...baseWhere,
-        tags: { contains: 'quick_highlight' }
-      },
-      take: 5,
-      orderBy: { publishedAt: 'desc' }
-    });
+    const [activeCats, recentPool] = await Promise.all([
+      getAllCategories(false).catch(() => []),
+      prisma.article.findMany({
+        where: baseWhere,
+        take: 150,
+        orderBy: { publishedAt: 'desc' },
+        select: ARTICLE_CARD_SELECT
+      })
+    ]);
 
-    if (quickHighlights.length < 5) {
-      const existingHighlightIds = quickHighlights.map(q => q.id);
-      const extra = await prisma.article.findMany({
-        where: {
-          ...baseWhere,
-          id: { notIn: [...excludedFromHighlights, ...existingHighlightIds] }
-        },
-        take: 5 - quickHighlights.length,
-        orderBy: [
-          { viewsCount: 'desc' },
-          { publishedAt: 'desc' }
-        ]
-      });
-      quickHighlights = [...quickHighlights, ...extra];
+    const explicitLead =
+      recentPool.find((a) => a.isLeadStory) ||
+      (recentPool.length >= 150
+        ? await prisma.article.findFirst({
+            where: { ...baseWhere, isLeadStory: true },
+            orderBy: { publishedAt: 'desc' },
+            select: ARTICLE_CARD_SELECT
+          })
+        : null);
+
+    const leadStory = explicitLead || recentPool[0] || null;
+    const excludeLeadId = leadStory?.id ? [leadStory.id] : [];
+
+    const subLeads = recentPool
+      .filter((art) => !excludeLeadId.includes(art.id))
+      .slice(0, 4);
+
+    // 1. Top News (Trending)
+    let trendingList = recentPool.filter((a) => a.isTrending).slice(0, 5);
+    if (trendingList.length < 5) {
+      const trendingIds = new Set(trendingList.map((t) => t.id));
+      const poolByViews = [...recentPool]
+        .filter((a) => !trendingIds.has(a.id))
+        .sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
+      trendingList = [...trendingList, ...poolByViews.slice(0, 5 - trendingList.length)];
     }
 
-    const categoryKeys = ['entertainment', 'world', 'explainer', 'lifestyle', 'auto', 'tech', 'education', 'business', 'fashion', 'cricket', 'sports', 'national', 'india'];
-    const categories = {};
+    // 2. Quick Highlights (zero duplicates against lead, subLeads, trending)
+    const excludedHighlightIds = new Set([
+      ...excludeLeadId,
+      ...subLeads.map((s) => s.id),
+      ...trendingList.map((t) => t.id)
+    ]);
 
-    await Promise.all(categoryKeys.map(async (cat) => {
-      categories[cat] = await prisma.article.findMany({
-        where: {
-          ...baseWhere,
-          category: cat
-        },
-        take: 4,
-        orderBy: { publishedAt: 'desc' }
-      });
-    }));
+    let quickHighlights = recentPool
+      .filter((a) => String(a.tags || '').includes('quick_highlight'))
+      .slice(0, 5);
+    if (quickHighlights.length < 5) {
+      const existingHighlightIds = new Set(quickHighlights.map((q) => q.id));
+      const poolByEngagement = [...recentPool]
+        .filter((a) => !excludedHighlightIds.has(a.id) && !existingHighlightIds.has(a.id))
+        .sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
+      quickHighlights = [...quickHighlights, ...poolByEngagement.slice(0, 5 - quickHighlights.length)];
+    }
+
+    // 3. Bucket all active + default categories (up to 7 items each) from recentPool in memory
+    const allCategorySlugs = Array.from(
+      new Set([
+        ...defaultCategoryKeys,
+        ...activeCats.map((c) => String(c.slug || '').toLowerCase().trim()).filter(Boolean)
+      ])
+    );
+
+    const categories = {};
+    for (const slug of allCategorySlugs) {
+      categories[slug] = [];
+    }
+
+    for (const art of recentPool) {
+      const catKey = String(art.category || '').toLowerCase().trim();
+      if (!catKey || !categories[catKey]) continue;
+      if (categories[catKey].length < 7) {
+        categories[catKey].push(art);
+      }
+    }
+
+    // Backfill only sparse categories if recentPool saturated at 150 rows
+    if (recentPool.length >= 150) {
+      const sparseCats = allCategorySlugs.filter((slug) => categories[slug].length < 4);
+      for (const cat of sparseCats) {
+        categories[cat] = await prisma.article.findMany({
+          where: { ...baseWhere, category: cat },
+          take: 7,
+          orderBy: { publishedAt: 'desc' },
+          select: ARTICLE_CARD_SELECT
+        });
+      }
+    }
 
     return {
       leadStory,
       subLeads,
       quickHighlights,
       trending: trendingList,
-      categories
+      categories,
+      recentArticles: recentPool.slice(0, 20)
     };
   });
 };
@@ -827,16 +875,10 @@ export const getStatesFeed = async (query = {}) => {
         state: { not: null }
       },
       orderBy: { publishedAt: 'desc' },
-      include: {
+      select: {
+        ...ARTICLE_CARD_SELECT,
         reporter: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            phone: true,
-            city: true,
-            profileImage: true
-          }
+          select: PUBLIC_REPORTER_SELECT
         }
       }
     });

@@ -1,6 +1,12 @@
 import { prisma } from '../../config/db.js';
 import { cacheWrap, invalidateCacheNamespace } from '../../config/cache.js';
 
+async function invalidateCategoryCaches(includeArticles = true) {
+  const tasks = [invalidateCacheNamespace('categories')];
+  if (includeArticles) tasks.push(invalidateCacheNamespace('articles'));
+  await Promise.all(tasks);
+}
+
 export const DEFAULT_CATEGORIES = [
   { "name": "Latest News", "slug": "latest", "order": 1, "isActive": true },
   { "name": "India", "slug": "india", "order": 2, "isActive": true },
@@ -87,7 +93,7 @@ export async function createCategory(data) {
   }
 
   const created = await prisma.category.findUnique({ where: { id: newCat.id } });
-  await invalidateCacheNamespace('categories');
+  await invalidateCategoryCaches(true);
   return created;
 }
 
@@ -134,14 +140,13 @@ export async function updateCategory(id, data) {
         where: { category: current.slug },
         data: { category: data.slug.trim() }
       });
-      await invalidateCacheNamespace('articles');
     } catch (syncErr) {
       console.warn('Article category sync error:', syncErr.message);
     }
   }
 
   const updated = await prisma.category.findUnique({ where: { id } });
-  await invalidateCacheNamespace('categories');
+  await invalidateCategoryCaches(true);
   return updated;
 }
 
@@ -153,7 +158,7 @@ export async function reorderCategories(orderedIds) {
       data: { order: i + 1 }
     });
   }
-  await invalidateCacheNamespace('categories');
+  await invalidateCategoryCaches(false);
   return await getAllCategories(true);
 }
 
@@ -172,5 +177,5 @@ export async function deleteCategory(id) {
       data: { order: i + 1 }
     });
   }
-  await invalidateCacheNamespace('categories');
+  await invalidateCategoryCaches(true);
 }
