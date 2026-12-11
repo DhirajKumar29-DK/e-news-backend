@@ -145,6 +145,9 @@ model PaperSlot {
   bulletPoints        String?   @db.Text
   photoCaption        String?   @db.Text
   isAd                Boolean   @default(false)
+  importanceScore     Int       @default(50)
+  isLockedByAdmin     Boolean   @default(false)
+  sourceMetadata      String?   @db.Text
   deletedAt           DateTime?
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
@@ -183,18 +186,29 @@ model Article {
   reporterId      String?
   reporter        User?     @relation("ReporterArticles", fields: [reporterId], references: [id], onDelete: SetNull)
   adminFeedback   String?   @db.Text
-  submittedAt     DateTime?
-  reviewedAt      DateTime?
-  reviewedBy      String?
-  publishedAt     DateTime  @default(now())
-  deletedAt       DateTime?
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  submittedAt        DateTime?
+  reviewedAt         DateTime?
+  reviewedBy         String?
+  isAiAggregated     Boolean   @default(false)
+  sourceType         String?
+  sourceName         String?
+  sourceUrl          String?   @db.Text
+  verificationStatus String    @default("UNCHECKED")
+  credibilityScore   Int       @default(50)
+  verificationNotes  String?   @db.Text
+  scheduledPublishAt DateTime?
+  clusterId          String?
+  publishedAt        DateTime  @default(now())
+  deletedAt          DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
   @@index([category])
   @@index([status])
   @@index([reporterId])
   @@index([state])
+  @@index([isAiAggregated])
+  @@index([scheduledPublishAt])
   @@index([deletedAt])
   @@map("articles")
 }
@@ -417,11 +431,14 @@ model EpaperAutomationConfig {
   editionSlug      String                 @unique @default("patna-main")
   isEnabled        Boolean                @default(false)
   scheduleTime     String                 @default("05:00") // 24-hr format (05:00 AM)
-  timezone         String                 @default("Asia/Kolkata")
-  targetCity       String                 @default("पटना")
-  totalPages       Int                    @default(8)
-  autoPublish      Boolean                @default(false) // False = Hybrid (Admin Review Required)
-  blueprints       EpaperPageBlueprint[]
+  timezone               String                 @default("Asia/Kolkata")
+  targetCity             String                 @default("पटना")
+  totalPages             Int                    @default(8)
+  autoPublish            Boolean                @default(false) // False = Hybrid (Admin Review Required)
+  rollingCurationEnabled Boolean                @default(true) // Collect & upgrade top news every N hours before morning publish
+  curationIntervalHours  Int                    @default(2)
+  lastCuratedAt          DateTime?
+  blueprints             EpaperPageBlueprint[]
   jobs             EpaperScheduleJobLog[]
   createdAt        DateTime               @default(now())
   updatedAt        DateTime               @updatedAt
@@ -484,4 +501,80 @@ model PushSubscription {
   updatedAt    DateTime  @updatedAt
 
   @@map("push_subscriptions")
+}
+
+// -------------------------------------------------------------
+// NEWS AGGREGATION, CLUSTERING & VERIFICATION MODELS
+// -------------------------------------------------------------
+
+model NewsSource {
+  id                  String   @id @default(uuid())
+  slug                String   @unique
+  name                String
+  sourceType          String   @default("OPEN_DATA") // OFFICIAL_GOV, OPEN_DATA, DISCOVERY_RSS
+  region              String   @default("INDIA") // INDIA, BIHAR, WORLD
+  language            String   @default("hi")
+  feedUrl             String   @db.Text
+  licenseType         String   @default("OPEN")
+  commercialAllowed   Boolean  @default(true)
+  attributionRequired Boolean  @default(true)
+  credibilityTier     String   @default("TIER_2_OPEN_VERIFIED") // TIER_1_OFFICIAL, TIER_2_OPEN_VERIFIED, TIER_3_DISCOVERY_ONLY
+  isEnabled           Boolean  @default(true)
+  lastFetchedAt       DateTime?
+  lastStatus          String?
+  lastError           String?  @db.Text
+  itemsCountLastRun   Int      @default(0)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([isEnabled, region])
+  @@map("news_sources")
+}
+
+model NewsEventCluster {
+  id                 String              @id @default(uuid())
+  clusterKey         String              @unique
+  canonicalTitle     String              @db.Text
+  summary            String?             @db.Text
+  topic              String              @default("general")
+  region             String              @default("INDIA")
+  sourceCount        Int                 @default(1)
+  officialConfirmed  Boolean             @default(false)
+  credibilityScore   Int                 @default(40)
+  verificationStatus String              @default("SINGLE_SOURCE_UNVERIFIED")
+  factCheckStatus    String              @default("NOT_CHECKED")
+  evidenceJson       String?             @db.LongText
+  promotedArticleId  String?
+  status             String              @default("NEW") // NEW, DRAFTED, DISMISSED
+  firstSeenAt        DateTime            @default(now())
+  lastSeenAt         DateTime            @default(now())
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  items              IngestedNewsItem[]
+
+  @@index([status, credibilityScore])
+  @@index([lastSeenAt])
+  @@map("news_event_clusters")
+}
+
+model IngestedNewsItem {
+  id           String            @id @default(uuid())
+  sourceSlug   String
+  sourceName   String
+  sourceUrl    String            @db.Text
+  contentHash  String            @unique @db.VarChar(64)
+  title        String            @db.Text
+  summary      String?           @db.Text
+  region       String            @default("INDIA")
+  language     String            @default("hi")
+  topic        String            @default("general")
+  licenseTag   String            @default("OPEN")
+  publishedAt  DateTime          @default(now())
+  clusterId    String?
+  cluster      NewsEventCluster? @relation(fields: [clusterId], references: [id], onDelete: SetNull)
+  createdAt    DateTime          @default(now())
+
+  @@index([sourceSlug, publishedAt])
+  @@index([clusterId])
+  @@map("ingested_news_items")
 }

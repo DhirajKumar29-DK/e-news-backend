@@ -192,6 +192,7 @@ export const getArticles = async (query = {}, user = null) => {
     isTrending,
     reporterId,
     reviewQueue,
+    excludeUnreviewed,
     page = 1,
     limit = 10,
     sortBy = 'publishedAt',
@@ -209,9 +210,16 @@ export const getArticles = async (query = {}, user = null) => {
     where.reporterId = reporterId;
   }
 
-  // Editorial Review Queue filter
+  // Editorial Review Queue filter vs Articles CMS (excludes unaccepted queue items when requested)
   if (reviewQueue === 'true') {
     where.status = { in: ['PENDING_REVIEW', 'NEEDS_REVISION'] };
+  } else if (excludeUnreviewed === 'true' && !where.reporterId) {
+    const allowedCmsStatuses = ['PUBLISHED', 'DRAFT', 'SCHEDULED', 'APPROVED', 'UNPUBLISHED'];
+    if (status && status !== 'all' && allowedCmsStatuses.includes(status)) {
+      where.status = status;
+    } else {
+      where.status = { in: allowedCmsStatuses };
+    }
   } else if (status && status !== 'all') {
     where.status = status;
   }
@@ -534,7 +542,7 @@ export const reviewArticle = async (id, reviewData, adminUser) => {
     throw new AppError('Article not found', 404);
   }
 
-  const { action, feedback, category, isLeadStory, isTrending } = reviewData;
+  const { action, feedback, category, isLeadStory, isTrending, scheduledPublishAt } = reviewData;
   const upperAction = (action || '').toUpperCase();
 
   const updatePayload = {
@@ -556,12 +564,33 @@ export const reviewArticle = async (id, reviewData, adminUser) => {
     case 'PUBLISH':
       updatePayload.status = 'PUBLISHED';
       updatePayload.publishedAt = new Date();
+      updatePayload.scheduledPublishAt = null;
       updatePayload.adminFeedback = null;
+      if (!article.verificationStatus || article.verificationStatus === 'UNCHECKED' || article.verificationStatus === 'SINGLE_SOURCE_UNVERIFIED') {
+        updatePayload.verificationStatus = 'HUMAN_VERIFIED';
+      }
       break;
+
+    case 'SCHEDULE': {
+      const targetDate = scheduledPublishAt ? new Date(scheduledPublishAt) : null;
+      if (!targetDate || Number.isNaN(targetDate.getTime())) {
+        throw new AppError('Valid scheduledPublishAt date/time is required when scheduling an article.', 400);
+      }
+      updatePayload.status = 'SCHEDULED';
+      updatePayload.scheduledPublishAt = targetDate;
+      updatePayload.adminFeedback = null;
+      if (!article.verificationStatus || article.verificationStatus === 'UNCHECKED' || article.verificationStatus === 'SINGLE_SOURCE_UNVERIFIED') {
+        updatePayload.verificationStatus = 'HUMAN_VERIFIED';
+      }
+      break;
+    }
 
     case 'APPROVE':
       updatePayload.status = 'APPROVED';
       updatePayload.adminFeedback = null;
+      if (!article.verificationStatus || article.verificationStatus === 'UNCHECKED' || article.verificationStatus === 'SINGLE_SOURCE_UNVERIFIED') {
+        updatePayload.verificationStatus = 'HUMAN_VERIFIED';
+      }
       break;
 
     case 'REQUEST_REVISION':
@@ -582,7 +611,7 @@ export const reviewArticle = async (id, reviewData, adminUser) => {
       break;
 
     default:
-      throw new AppError(`Invalid review action. Must be PUBLISH, APPROVE, REQUEST_REVISION, REJECT, or UNPUBLISH.`, 400);
+      throw new AppError(`Invalid review action. Must be PUBLISH, SCHEDULE, APPROVE, REQUEST_REVISION, REJECT, or UNPUBLISH.`, 400);
   }
 
   const updated = await prisma.article.update({
@@ -612,20 +641,26 @@ export const reviewArticle = async (id, reviewData, adminUser) => {
  * Get Editorial Review Queue (Admin Only)
  */
 export const getReviewQueue = async (query = {}) => {
-  const { page = 1, limit = 20, status = 'PENDING_REVIEW' } = query;
+  const { page = 1, limit = 20, status = 'PENDING_REVIEW', sourceOrigin = 'ALL' } = query;
 
   const where = {
     deletedAt: null,
     status: status === 'ALL'
-      ? { in: ['PENDING_REVIEW', 'NEEDS_REVISION', 'APPROVED', 'REJECTED'] }
+      ? { in: ['PENDING_REVIEW', 'NEEDS_REVISION', 'SCHEDULED', 'APPROVED', 'REJECTED'] }
       : status
   };
+
+  if (sourceOrigin === 'AI') {
+    where.isAiAggregated = true;
+  } else if (sourceOrigin === 'REPORTER') {
+    where.isAiAggregated = false;
+  }
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const take = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
   const skip = (pageNum - 1) * take;
 
-  const [total, articles, pendingCount, revisionCount] = await Promise.all([
+  const [total, articles, pendingCount, revisionCount, rejectedCount, scheduledCount, aiPendingCount] = await Promise.all([
     prisma.article.count({ where }),
     prisma.article.findMany({
       where,
@@ -647,7 +682,10 @@ export const getReviewQueue = async (query = {}) => {
       }
     }),
     prisma.article.count({ where: { deletedAt: null, status: 'PENDING_REVIEW' } }),
-    prisma.article.count({ where: { deletedAt: null, status: 'NEEDS_REVISION' } })
+    prisma.article.count({ where: { deletedAt: null, status: 'NEEDS_REVISION' } }),
+    prisma.article.count({ where: { deletedAt: null, status: 'REJECTED' } }),
+    prisma.article.count({ where: { deletedAt: null, status: 'SCHEDULED' } }),
+    prisma.article.count({ where: { deletedAt: null, status: 'PENDING_REVIEW', isAiAggregated: true } })
   ]);
 
   return {
@@ -660,7 +698,11 @@ export const getReviewQueue = async (query = {}) => {
     },
     counts: {
       pendingReview: pendingCount,
-      needsRevision: revisionCount
+      needsRevision: revisionCount,
+      rejected: rejectedCount,
+      scheduled: scheduledCount,
+      aiDraftsPending: aiPendingCount,
+      total: pendingCount + revisionCount + scheduledCount + rejectedCount
     }
   };
 };

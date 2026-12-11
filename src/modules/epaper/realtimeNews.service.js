@@ -74,6 +74,11 @@ export function detectTopicFromPrompt(text = '') {
     return 'CITY_LOCAL';
   }
 
+  // 1b. Front Page / Lead Broadsheet MUST precede WORLD/SPORTS even if prompt mentions "भारत और दुनिया की बड़ी खबरें"
+  if (/\b(front\s*page|lead\s*page)\b|मुख्य\s*पृष्ठ|फ्रंट\s*पेज|प्रमुख\s*पृष्ठ/i.test(cleanT)) {
+    return 'FRONT_PAGE';
+  }
+
   // 2. Sports (Cricket, Football, Boxing, etc.)
   if (/\b(cricket|football|boxing|hockey|tennis|badminton|kabaddi|kushti|dangal|sports?|match|fifa|ipl|wpl)\b|क्रिकेट|फुटबॉल|बॉक्सिंग|खेल|मैच|हॉकी|टेनिस|बैडमिंटन|कबड्डी|कुश्ती|दंगल|दौड़|एथलीट|गोल्ड मेडल/i.test(cleanT)) {
     return 'SPORTS';
@@ -169,10 +174,63 @@ function decodeXmlEntities(text) {
 }
 
 /**
- * Strict 24-Hour Date-Window Validator:
- * For latest-news requests (today/null): Enforces an exact rolling 24-hour window from Date.now().
- * Rejects missing, unparseable, stale (>24h), and future-dated timestamps.
- * For historical archive requests: Enforces publication within the target edition day window.
+ * Format any timestamp/Date into Asia/Kolkata YYYY-MM-DD
+ */
+export function getIstDateString(dateInput = Date.now()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+/**
+ * Compute strict Asia/Kolkata allowed date window for the active newspaper cycle.
+ * Never permits 2+ day old, 1-week old, 1-month old, or future stories into today/tomorrow editions.
+ */
+export function getIstCycleBounds(targetDateStr = null) {
+  const now = Date.now();
+  const todayIst = getIstDateString(now);
+  const tomorrowIst = getIstDateString(now + 24 * 60 * 60 * 1000);
+  const cleanTarget = targetDateStr && /^\d{4}-\d{2}-\d{2}$/.test(targetDateStr) ? targetDateStr : todayIst;
+
+  if (cleanTarget < todayIst) {
+    return {
+      mode: 'ARCHIVE',
+      isArchive: true,
+      targetDate: cleanTarget,
+      allowedIstDates: new Set([cleanTarget]),
+      minTimeMs: null,
+      maxTimeMs: now + 15 * 60 * 1000
+    };
+  }
+
+  if (cleanTarget >= tomorrowIst) {
+    // Preparing tomorrow morning's edition during today's rolling 24h cycle:
+    // Only today (IST) and early-morning tomorrow (IST) within rolling 24h are valid.
+    return {
+      mode: 'ROLLING_NEXT_MORNING',
+      isArchive: false,
+      targetDate: tomorrowIst,
+      allowedIstDates: new Set([todayIst, tomorrowIst]),
+      minTimeMs: now - 24 * 60 * 60 * 1000,
+      maxTimeMs: now + 15 * 60 * 1000
+    };
+  }
+
+  // Same-day edition: strictly today's IST calendar date AND within last 24h
+  return {
+    mode: 'SAME_DAY_IST',
+    isArchive: false,
+    targetDate: todayIst,
+    allowedIstDates: new Set([todayIst]),
+    minTimeMs: now - 24 * 60 * 60 * 1000,
+    maxTimeMs: now + 15 * 60 * 1000
+  };
+}
+
+/**
+ * Strict IST Date-Window Validator:
+ * Guarantees same-day / active-cycle freshness: rejects missing/invalid timestamps,
+ * future timestamps, stale >24h news, and stories from previous days (e.g. 2nd on 4th/5th).
  */
 export function validateItemFreshness(pubDateStr, targetDateStr = null) {
   if (!pubDateStr) return { isValid: false, reason: 'MISSING_PUBDATE' };
@@ -180,33 +238,13 @@ export function validateItemFreshness(pubDateStr, targetDateStr = null) {
   if (isNaN(pubTime)) return { isValid: false, reason: 'INVALID_TIMESTAMP' };
 
   const now = Date.now();
-  const todayIso = new Date(now).toISOString().split('T')[0];
-  const isArchiveDate = targetDateStr && /^\d{4}-\d{2}-\d{2}$/.test(targetDateStr) && targetDateStr !== todayIso;
+  const bounds = getIstCycleBounds(targetDateStr);
 
-  if (isArchiveDate) {
-    const target = new Date(targetDateStr);
-    const targetStart = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate(), 0, 0, 0, 0)).getTime();
-    const targetEnd = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate(), 23, 59, 59, 999)).getTime();
-    const minTime = targetStart - (12 * 3600 * 1000);
-    const maxTime = targetEnd + (12 * 3600 * 1000);
-
-    const valid = pubTime >= minTime && pubTime <= maxTime;
-    return {
-      isValid: valid,
-      mode: 'ARCHIVE',
-      reason: valid ? 'OK' : 'OUTSIDE_ARCHIVE_WINDOW',
-      hoursAgo: Math.round((now - pubTime) / 3600000)
-    };
-  }
-
-  // Strict rolling 24-hour window from current execution moment
-  const maxAllowedFuture = now + (15 * 60 * 1000); // 15 min clock-drift cushion
-  if (pubTime > maxAllowedFuture) {
+  if (pubTime > bounds.maxTimeMs) {
     return { isValid: false, reason: 'FUTURE_TIMESTAMP' };
   }
 
-  const minAllowedRolling24h = now - (24 * 3600 * 1000); // exactly 24.0 hours ago
-  if (pubTime < minAllowedRolling24h) {
+  if (!bounds.isArchive && bounds.minTimeMs !== null && pubTime < bounds.minTimeMs) {
     return {
       isValid: false,
       reason: 'STALE_OVER_24H',
@@ -214,9 +252,18 @@ export function validateItemFreshness(pubDateStr, targetDateStr = null) {
     };
   }
 
-  const diffMs = now - pubTime;
+  const storyIst = getIstDateString(pubTime);
+  if (!storyIst || !bounds.allowedIstDates.has(storyIst)) {
+    return {
+      isValid: false,
+      reason: `OUTSIDE_IST_CYCLE(${storyIst})`,
+      hoursAgo: Math.round((now - pubTime) / 3600000)
+    };
+  }
+
+  const diffMs = Math.max(0, now - pubTime);
   const hoursAgo = Math.max(0, Math.floor(diffMs / 3600000));
-  return { isValid: true, mode: 'LATEST_ROLLING_24H', hoursAgo };
+  return { isValid: true, mode: bounds.mode, storyIst, hoursAgo, pubTimeMs: pubTime };
 }
 
 /**
@@ -295,34 +342,36 @@ export function calculateStorySimilarity(titleA = '', titleB = '') {
 
 export const COMPETITOR_MEDIA_PATTERNS = [
   'Prabhat Khabar', 'PrabhatKhabar', 'प्रभात खबर', 'प्रभातखबर',
-  'ABP News', 'ABP Live', 'ABP Ganga', 'ABP Sanjha', 'ABP Majha', 'ABP Asmita', 'ABP Ananda', 'ABP',
+  'ABP News Hindi', 'ABP News', 'ABP Live', 'ABP Ganga', 'ABP Sanjha', 'ABP Majha', 'ABP Asmita', 'ABP Ananda', 'ABP',
   'एबीपी न्यूज़', 'एबीपी न्यूज', 'एबीपी लाइव', 'एबीपी गंगा', 'एबीपी',
   'ETV Bharat', 'ETV Bihar', 'ETV UP', 'ETV News', 'ETV', 'ईटीवी भारत', 'ईटीवी बिहार', 'ईटीवी',
-  'Dainik Jagran', 'Jagran New Media', 'Jagran Josh', 'Jagran Hindi', 'Jagran', 'दैनिक जागरण', 'जागरण',
-  'Dainik Bhaskar', 'दैनिक भास्कर', 'भास्कर अपडेट्स', 'भास्कर', 'Bhaskar',
+  'Dainik Jagran', 'Jagran New Media', 'Jagran Josh', 'Jagran Hindi', 'Jagran Inext', 'Jagran', 'दैनिक जागरण', 'जागरण',
+  'Dainik Bhaskar', 'Divya Bhaskar', 'दैनिक भास्कर', 'भास्कर अपडेट्स', 'भास्कर', 'Bhaskar',
   'Live Hindustan', 'Hindustan Times', 'Hindustan', 'लाइव हिन्दुस्तान', 'लाइव हिंदुस्तान', 'हिन्दुस्तान', 'हिंदुस्तान',
   'Amar Ujala', 'Amarujala', 'अमर उजाला',
-  'Aaj Tak', 'AajTak', 'आज तक', 'आजतक',
+  'Aaj Tak', 'AajTak Hindi', 'AajTak', 'आज तक', 'आजतक',
   'India Today Group', 'India Today', 'इंडिया टुडे',
   'NDTV India', 'NDTV 24x7', 'NDTV Profit', 'NDTV MPCG', 'NDTV Rajasthan', 'NDTV', 'एनडीटीवी इंडिया', 'एनडीटीवी',
-  'News18 Bihar', 'News18 Hindi', 'News18 India', 'News18 UP', 'News18 MP', 'News18', 'News 18', 'CNN News18',
+  'News18 Bihar', 'News18 Hindi', 'News18 India', 'News18 UP', 'News18 MP', 'News18 Lokmat', 'News18 Bangla', 'News18', 'News 18', 'CNN News18',
   'न्यूज़18 बिहार', 'न्यूज18 बिहार', 'न्यूज़18', 'न्यूज18', 'न्यूज़ 18', 'न्यूज 18',
   'TV9 Bharatvarsh', 'TV9 Hindi', 'TV9 Bihar', 'TV9', 'टीवी9 भारतवर्ष', 'टीवी9',
-  'Zee Bihar Jharkhand', 'Zee Hindustan', 'Zee News', 'Zee UP', 'Zee Rajasthan', 'Zee Bharat', 'Zee 24 Ghanta', 'Zee',
+  'Zee Bihar Jharkhand', 'Zee Hindustan', 'Zee News Hindi', 'Zee News', 'Zee Business', 'Zee UP', 'Zee Rajasthan', 'Zee Bharat', 'Zee 24 Ghanta', 'Zee',
   'ज़ी बिहार झारखंड', 'जी बिहार झारखंड', 'ज़ी हिन्दुस्तान', 'जी हिंदुस्तान', 'ज़ी न्यूज़', 'जी न्यूज़', 'ज़ी न्यूज', 'जी न्यूज',
   'India TV', 'IndiaTV', 'इंडिया टीवी',
   'Republic Bharat', 'Republic TV', 'Republic World', 'R Bharat', 'रिपब्लिक भारत', 'रिपब्लिक टीवी',
-  'Times of India', 'The Times of India', 'TOI', 'टाइम्स ऑफ इंडिया',
-  'The Hindu', 'Indian Express', 'The Indian Express', 'Financial Express',
+  'Times of India', 'The Times of India', 'Times Now', 'Mirror Now', 'TOI', 'टाइम्स ऑफ इंडिया', 'टाइम्स नाउ',
+  'The Hindu', 'Indian Express', 'The Indian Express', 'Financial Express', 'The Economic Times', 'Economic Times', 'Business Standard',
   'Live Cities', 'LiveCities', 'लाइव सिटीज', 'लाइव सिटीज़',
-  'Firstpost', 'Oneindia', 'One India', 'Moneycontrol', 'CNBC Awaaz', 'CNBC',
+  'Firstpost', 'Oneindia Hindi', 'Oneindia', 'One India', 'वनइंडिया हिंदी', 'वनइंडिया', 'Moneycontrol', 'CNBC-TV18', 'CNBC Awaaz', 'CNBC',
+  'The Lallantop', 'Lallantop', 'दी लल्लनटॉप', 'लल्लनटॉप',
+  'Inshorts', 'इनशॉर्ट्स',
   'Punjab Kesari', 'पंजाब केसरी', 'Navodaya Times', 'नवोदय टाइम्स',
   'Rashtriya Sahara', 'राष्ट्रीय सहारा', 'Sahara Samay', 'सहारा समय',
   'Jansatta', 'जनसत्ता',
-  'Navbharat Times', 'Navbharat Live', 'Navbharat News', 'Navbharat', 'नवभारत टाइम्स', 'नवभारत लाइव', 'नवभारत न्यूज़', 'नवभारत न्यूज', 'नवभारतलाइव', 'नवभारत', 'NBT Live', 'NBT',
-  'Patrika', 'Rajasthan Patrika', 'पत्रिका', 'राजस्थान पत्रिका', 'Patrika News',
+  'Navbharat Times', 'Navbharat Live', 'Navbharat News', 'NavaBharat', 'Nav Bharat', 'Navbharat', 'नवभारत टाइम्स', 'नवभारत लाइव', 'नवभारत न्यूज़', 'नवभारत न्यूज', 'नवभारतलाइव', 'नवभारत', 'NBT Live', 'NBT',
+  'Rajasthan Patrika', 'Patrika News', 'Patrika', 'राजस्थान पत्रिका', 'पत्रिका',
   'Dainik Navajyoti', 'Navajyoti', 'दैनिक नवज्योति', 'नवज्योति',
-  'Inext', 'आईनेक्स्ट', 'Jagran Inext',
+  'Inext', 'आईनेक्स्ट',
   'News State', 'न्यूज़ स्टेट', 'न्यूज स्टेट',
   'Sadhna News', 'साधना न्यूज़', 'साधना न्यूज',
   'APN News', 'एपीएन न्यूज़', 'एपीएन न्यूज',
@@ -336,9 +385,44 @@ export const COMPETITOR_MEDIA_PATTERNS = [
   'News Nation', 'न्यूज़ नेशन', 'न्यूज नेशन',
   'News 24', 'News24', 'न्यूज़ 24', 'न्यूज 24',
   'Bharat Samachar', 'भारत समाचार', 'Sudarshan News', 'सुदर्शन न्यूज़', 'सुदर्शन न्यूज',
-  'Lokmat Hindi', 'Lokmat', 'लोकमत',
-  'BBC Hindi', 'BBC News', 'BBC', 'बीबीसी हिंदी', 'बीबीसी',
-  'ANI', 'PTI', 'UNI', 'IANS', 'एएनआई', 'पीटीआई', 'Reuters'
+  'Lokmat Hindi', 'Lokmat', 'लोकमत', 'Loksatta', 'Sakal', 'Maharashtra Times',
+  'Gujarat Samachar', 'Mathrubhumi', 'Manorama', 'Eenadu', 'Dinamalar', 'Dinakaran',
+  'Livemint', 'Live Mint', 'Deccan Herald', 'Deccan Chronicle', 'The Telegraph', 'The Statesman', 'The Tribune',
+  'Asianet News', 'Asianet', 'NewsX', 'DD News', 'DNA India', 'Mid-Day', 'Free Press Journal', 'Outlook India', 'India.com',
+  'ThePrint', 'The Print', 'The Wire', 'Scroll.in', 'The Quint', 'Newslaundry', 'OpIndia', 'Swarajya',
+  'Dailyhunt', 'Daily Hunt', 'डेलीहंट', 'Webdunia', 'वेबदुनिया',
+  'BBC Hindi', 'BBC News', 'BBC Urdu', 'BBC', 'बीबीसी हिंदी', 'बीबीसी',
+  'WION', 'CNN', 'Fox News', 'Al Jazeera', 'DW Hindi', 'DW News',
+  'ANI News', 'ANI', 'PTI-Bhasha', 'पीटीआई-भाषा', 'पीटीआई भाषा', 'PTI', 'UNI', 'IANS', 'Reuters', 'Associated Press', 'AP News', 'AFP', 'Bloomberg', 'एएनआई', 'पीटीआई', 'आईएएनएस', 'यूएनआई', 'रॉयटर्स'
+];
+
+// Unambiguous full brand names safe to strip even when glued directly onto Devanagari/English (e.g. Dainik BhaskarSpiceJet, AajTakबंगाल)
+const GLUED_BRAND_NAMES = [
+  'The Lallantop', 'Lallantop', 'दी लल्लनटॉप', 'लल्लनटॉप',
+  'Inshorts', 'इनशॉर्ट्स',
+  'Dainik Bhaskar', 'Divya Bhaskar', 'दैनिक भास्कर',
+  'Dainik Jagran', 'दैनिक जागरण', 'Jagran', 'जागरण',
+  'Prabhat Khabar', 'PrabhatKhabar', 'प्रभात खबर', 'प्रभातखबर',
+  'Live Hindustan', 'Hindustan Times', 'लाइव हिन्दुस्तान', 'लाइव हिंदुस्तान',
+  'Amar Ujala', 'Amarujala', 'अमर उजाला',
+  'Aaj Tak', 'AajTak Hindi', 'AajTak', 'आज तक', 'आजतक',
+  'Navbharat Times', 'Navbharat Live', 'NavaBharat', 'Navbharat', 'नवभारत टाइम्स', 'नवभारत',
+  'India Today', 'इंडिया टुडे',
+  'Times of India', 'The Times of India', 'Indian Express', 'The Indian Express', 'The Hindu', 'Economic Times', 'The Economic Times',
+  'Oneindia Hindi', 'Oneindia', 'वनइंडिया',
+  'News18 Bihar', 'News18 Hindi', 'News18 India', 'News18', 'न्यूज़18', 'न्यूज18',
+  'TV9 Bharatvarsh', 'TV9 Hindi', 'TV9', 'टीवी9',
+  'ETV Bharat', 'ETV Bihar', 'ईटीवी भारत',
+  'ABP News', 'ABP Live', 'एबीपी न्यूज़', 'एबीपी न्यूज',
+  'Zee Bihar Jharkhand', 'Zee Hindustan', 'Zee News', 'ज़ी न्यूज़', 'ज़ी न्यूज',
+  'BBC Hindi', 'BBC News', 'बीबीसी हिंदी', 'बीबीसी',
+  'Punjab Kesari', 'पंजाब केसरी', 'Haribhoomi', 'हरिभूमि', 'Dailyhunt', 'डेलीहंट', 'Webdunia', 'वेबदुनिया',
+  'Reuters', 'Bloomberg', 'Associated Press', 'Al Jazeera', 'Firstpost', 'Moneycontrol', 'Livemint', 'ThePrint', 'The Wire', 'The Quint'
+];
+
+// Case-sensitive uppercase-only acronyms safe to strip when glued to Devanagari or Capitalized words (e.g. BBCसऊदी, BBCCyclone)
+const GLUED_ACRONYM_BRANDS = [
+  'NDTV', 'BBC', 'ANI', 'PTI', 'IANS', 'UNI', 'AFP', 'WION', 'TOI', 'NBT', 'ETV', 'ABP', 'TV9', 'CNN'
 ];
 
 const SORTED_MEDIA_ESCAPED = COMPETITOR_MEDIA_PATTERNS
@@ -347,23 +431,37 @@ const SORTED_MEDIA_ESCAPED = COMPETITOR_MEDIA_PATTERNS
   .map(m => m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
   .join('|');
 
+const SORTED_GLUED_ESCAPED = GLUED_BRAND_NAMES
+  .slice()
+  .sort((a, b) => b.length - a.length)
+  .map(m => m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('|');
+
 const RE_BRACKETED_MEDIA = new RegExp('[\\[\\(\\{【][\\s]*(?:' + SORTED_MEDIA_ESCAPED + ')[\\s]*[\\]\\)\\}】]', 'gi');
 const RE_INLINE_MEDIA_PROMPT = new RegExp('(?:\\b|\\s)(?:जानिए|पढ़ें|पढें|देखें|साभार|सौजन्य|स्रोत|courtesy|source|via|by|credit)\\s*[:：\\-]?\\s*(?:' + SORTED_MEDIA_ESCAPED + ')(?:\\s*पर)?', 'gi');
-const RE_HI_INLINE_ATTR = new RegExp('(?:' + SORTED_MEDIA_ESCAPED + ')\\s*(?:के\\s*(?:अनुसार|मुताबिक)|से\\s*(?:बातचीत\\s*में|कहा))', 'gi');
-const RE_HI_SUBJECT_ATTR = new RegExp('(?:' + SORTED_MEDIA_ESCAPED + ')\\s*ने', 'gi');
-const RE_HI_POSSESSIVE_ATTR = new RegExp('(?:' + SORTED_MEDIA_ESCAPED + ')\\s*(?:का|की|के)', 'gi');
-const RE_EN_INLINE_ATTR = new RegExp('(?:according\\s*to|as\\s*reported\\s*by|reported\\s*by|speaking\\s*to)\\s*(?:' + SORTED_MEDIA_ESCAPED + ')', 'gi');
+const RE_HI_INLINE_ATTR = new RegExp('(?:' + SORTED_MEDIA_ESCAPED + ')\\s*(?:के\\s*(?:अनुसार|मुताबिक)|से\\s*(?:बातचीत\\s*में|कहा)|की\\s*रिपोर्ट\\s*(?:के\\s*अनुसार|में))', 'gi');
+const RE_HI_SUBJECT_ATTR = new RegExp('(?:' + SORTED_MEDIA_ESCAPED + ')\\s*ने\\s+(?:बताया|कहा|दावा|रिपोर्ट)', 'gi');
+const RE_HI_POSSESSIVE_ATTR = new RegExp('(?:' + SORTED_MEDIA_ESCAPED + ')\\s*(?:का|की|के)\\s*(?:रिपोर्ट|खबर|दावा|अनुसार)', 'gi');
+const RE_EN_INLINE_ATTR = new RegExp('(?:according\\s*to|as\\s*reported\\s*by|reported\\s*by|speaking\\s*to|quoting|citing|told)\\s*(?:' + SORTED_MEDIA_ESCAPED + ')', 'gi');
+const RE_AGENCY_PAREN_TAG = /\(\s*(?:ANI|PTI|PTI-Bhasha|IANS|UNI|Reuters|AFP|AP|Bloomberg|BBC|NDTV)\s*\)/g;
+const RE_COMPOUND_HYPHEN_MEDIA = /\b(?:PTI-Bhasha|CNBC-TV18|CNN-News18|ET-Now|ABP-Ananda|Zee-News|News-18)\b/gi;
 const RE_PREFIX_MEDIA = new RegExp('^(?:(?:[\\-–—|/•·~]|(?:साभार|सौजन्य|स्रोत|courtesy|source|via)\\s*[:：\\-]?)\\s*)?(?:' + SORTED_MEDIA_ESCAPED + '|भास्कर अपडेट्स?|दैनिक भास्कर|अपडेट्स?|अपडेट\\s*::|ब्रेकिंग\\s*::|बड़ी ख़बर|बड़ी खबर|लाइव अपडेट्स?|Breaking News|Live Updates)\\s*[:：|–—-]+\\s*', 'gi');
 const RE_TRAILING_MEDIA = new RegExp('\\s*(?:[\\-–—|/•·~,]\\s*)?(?:' + SORTED_MEDIA_ESCAPED + ')\\s*[।|.\\-!?:;,)’"\'\\s]*$', 'i');
-const RE_STANDALONE_ANYWHERE = new RegExp('(?<=^|[\\s(‘"\'“])(?:' + SORTED_MEDIA_ESCAPED + ')(?:\\s*(?:Live|लाइव|Online|ऑनलाइन|Digital|डिजिटल|News|न्यूज़|न्यूज|Media|मीडिया|Network|नेटवर्क|Bureau|ब्यूरो|Desk|डेस्क|Hindi|हिंदी|Plus|प्लस|TV|टीवी|Times|टाइम्स))?[!?:;,-]*(?=[\\s।|.\\-!?:;,)\'"”’]|$)', 'gi');
+const RE_STANDALONE_ANYWHERE = new RegExp('(?<=^|[\\s(‘"\'“|/\\-–—])(?:' + SORTED_MEDIA_ESCAPED + ')(?:\\s*(?:Live|लाइव|Online|ऑनलाइन|Digital|डिजिटल|News|न्यूज़|न्यूज|Media|मीडिया|Network|नेटवर्क|Bureau|ब्यूरो|Desk|डेस्क|Hindi|हिंदी|Plus|प्लस|TV|टीवी|Times|टाइम्स))?[!?:;,-]*(?=[\\s।|.\\-!?:;,)\'"”’|/]|$)', 'gi');
+const RE_GLUED_BRAND = new RegExp('(?:' + SORTED_GLUED_ESCAPED + ')(?:\\s*(?:Hindi|Live|News|Plus|TV|हिंदी|लाइव|न्यूज़|न्यूज))?(?=[\\u0900-\\u097F]|[A-Z][a-z]|[\\s।|.,!?\\-–—]|$)', 'gi');
+const RE_GLUED_ACRONYM = new RegExp('(?<![A-Za-z0-9])(?:' + GLUED_ACRONYM_BRANDS.join('|') + ')(?:\\s*(?:Hindi|Live|News|Plus|TV|हिंदी|लाइव|न्यूज़|न्यूज))?(?=[\\u0900-\\u097F]|[A-Z][a-z]|[\\s।|.,!?\\-–—]|$)', 'g');
 
 /**
  * Universal Journalism Sanitizer:
- * Strictly eliminates competitor newspaper, TV channel, and news wire names from all copy.
+ * Strictly eliminates competitor newspaper, TV channel, and news agency names from all copy.
  */
 export function stripAllMediaChannelNames(text) {
   if (!text || typeof text !== 'string') return '';
   let clean = text;
+
+  // 0. Strip agency tags like (ANI), (PTI), (Reuters) and hyphenated brands cleanly
+  clean = clean.replace(RE_AGENCY_PAREN_TAG, ' ');
+  clean = clean.replace(RE_COMPOUND_HYPHEN_MEDIA, ' ');
 
   // 1. Remove bracketed / enclosed media tags: (Prabhat Khabar), [ABP News], 【ETV Bharat】
   clean = clean.replace(RE_BRACKETED_MEDIA, ' ');
@@ -372,9 +470,9 @@ export function stripAllMediaChannelNames(text) {
   clean = clean.replace(RE_INLINE_MEDIA_PROMPT, ' ');
 
   // 3. Transform inline attributions into neutral editorial phrasing
-  clean = clean.replace(RE_HI_INLINE_ATTR, 'सूत्रों के अनुसार');
-  clean = clean.replace(RE_HI_SUBJECT_ATTR, 'सूत्रों ने');
-  clean = clean.replace(RE_HI_POSSESSIVE_ATTR, 'सूत्रों का');
+  clean = clean.replace(RE_HI_INLINE_ATTR, 'आधिकारिक सूत्रों के अनुसार');
+  clean = clean.replace(RE_HI_SUBJECT_ATTR, 'सूत्रों ने बताया');
+  clean = clean.replace(RE_HI_POSSESSIVE_ATTR, 'प्रारंभिक रिपोर्ट');
   clean = clean.replace(RE_EN_INLINE_ATTR, 'according to official sources');
 
   // 4. Remove leading prefix publisher tags: 'Prabhat Khabar: ', 'प्रभात खबर : ', 'भास्कर अपडेट्स :: ', 'लाइव अपडेट्स :'
@@ -383,12 +481,19 @@ export function stripAllMediaChannelNames(text) {
   // 5. Remove trailing media names: '...Prabhat Khabar।', '...ABP News।', '...ETV Bharat।', '...Hindustan।'
   clean = clean.replace(RE_TRAILING_MEDIA, '');
 
-  // 6. Remove any leftover standalone competitor mentions anywhere in text
-  clean = clean.replace(RE_STANDALONE_ANYWHERE, '');
+  // 6. Remove any glued or standalone competitor/agency mentions (e.g. BBCसऊदी, Dainik BhaskarSpiceJet, AajTakबंगाल)
+  clean = clean.replace(RE_GLUED_BRAND, ' ');
+  clean = clean.replace(RE_GLUED_ACRONYM, ' ');
+  clean = clean.replace(RE_STANDALONE_ANYWHERE, ' ');
 
-  // 7. Clean dangling and orphaned punctuation
-  clean = clean.replace(/\s+[!?:;,\-]+\s+(?=[A-Z\u0900-\u097F])/g, ' ');
-  clean = clean.replace(/\s*[!?:;,\-]+\s*$/g, '');
+  // 6b. Strip orphaned publisher suffixes jammed directly onto Hindi/English words (e.g. Hindiसऊदी, Liveहिंद)
+  clean = clean.replace(/(?<![A-Za-z])(?:Hindi|Live)(?=[\u0900-\u097F])/g, ' ');
+  clean = clean.replace(/\s*\|\s*(?=[।.,!?]|$)/g, '');
+  clean = clean.replace(/^\s*\|\s*/gm, '');
+
+  // 7. Clean dangling and orphaned punctuation (preserve genuine ? and ! sentence endings)
+  clean = clean.replace(/\s+[:;,\-|]+\s+(?=[A-Z\u0900-\u097F])/g, ' ');
+  clean = clean.replace(/\s*[:;,\-|]+\s*$/g, '');
   clean = clean.replace(/\s*[\-–—|:;,~]\s*$/, '').trim();
 
   // 8. Fix punctuation artifacts (e.g., '? ।' -> '?', '! ।' -> '!', multiple danda/dots)
@@ -403,8 +508,97 @@ export function stripAllMediaChannelNames(text) {
   return clean;
 }
 
+const TRENDS_CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedTrendsData = { fetchedAt: 0, items: [] };
+let cachedTopBreakingData = { fetchedAt: 0, dateKey: '', items: [] };
+
+const JUNK_PROMOTIONAL_REGEX = /(?:live\s*tv|लाइव\s*टीवी|live\s*stream|लाइव\s*स्ट्रीम|vertical\s*format|वर्टिकल|school\s*assembly|स्कूल\s*असेंबली|शाम\s*की\s*बड़ी\s*खबरें|सुबह\s*की\s*बड़ी\s*खबरें|पढ़ें.*शाम\s*की|पढ़ें.*सुबह\s*की|rashifal|राशिफल|पंचांग|horoscope|kundali|superfast\s*100|nonstop\s*100|speed\s*news|न्यूज\s*फटाफट|फटाफट\s*खबरें|top\s*10\s*headlines|video:\s*|देखें\s*वीडियो|newscast\s*at|watch\s*hindi\s*breaking|free\s*live\s*tv|खरगोश|जानवरों\s*पर\s*परीक्षण|animal\s*testing|शौकीन|वायरल\s*वीडियो|viral\s*video|देसी\s*जुगाड़|अजब\s*गजब|amazon\s*sale|flipkart\s*sale|promo\s*code|coupon|discount\s*offer|buy\s*now|dream11|fantasy\s*team|satta\s*matka|sattamatka)/i;
+
+const HIGH_IMPACT_BREAKING_REGEX = /(?:ब्रेकिंग|बड़ी\s*खबर|महत्वपूर्ण|अहम\s*फैसला|ऐलान|कैबिनेट|संसद|लोकसभा|राज्यसभा|सुप्रीम\s*कोर्ट|हाईकोर्ट|प्रधानमंत्री|मुख्यमंत्री|पीएम\s*मोदी|नीतीश|राहुल|अमित\s*शाह|चुनाव\s*आयोग|अर्थव्यवस्था|बजट|सेंसेक्स|निफ्टी|रिजर्व\s*बैंक|rbi|isro|supreme\s*court|parliament|cabinet|breaking|election|world\s*cup|champion|final|tariff|war|ceasefire)/i;
+
 /**
- * Low-level RSS fetch with strict rolling 24h guarantee & description/snippet parsing
+ * Fetch live Google Trends India public search spikes (cached 10 mins per run)
+ */
+export async function fetchGoogleIndiaTrends() {
+  if (Date.now() - cachedTrendsData.fetchedAt < TRENDS_CACHE_TTL_MS && cachedTrendsData.items.length > 0) {
+    return cachedTrendsData.items;
+  }
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
+    const response = await fetch('https://trends.google.com/trending/rss?geo=IN', {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+      }
+    });
+    clearTimeout(timeoutId);
+    if (!response.ok) return [];
+
+    const xml = await response.text();
+    const itemMatches = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+    const trends = [];
+
+    for (const rawItem of itemMatches.slice(0, 20)) {
+      const titleMatch = rawItem.match(/<title>([\s\S]*?)<\/title>/);
+      const trafficMatch = rawItem.match(/<ht:approx_traffic>([\s\S]*?)<\/ht:approx_traffic>/);
+      const pubMatch = rawItem.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+
+      const rawTitle = titleMatch ? decodeXmlEntities(titleMatch[1]).trim() : '';
+      if (!rawTitle) continue;
+
+      if (pubMatch?.[1]) {
+        const pubMs = new Date(pubMatch[1]).getTime();
+        if (!isNaN(pubMs) && Date.now() - pubMs > 30 * 3600 * 1000) continue;
+      }
+
+      const rawTraffic = trafficMatch ? trafficMatch[1].replace(/[^\d]/g, '') : '0';
+      const trafficNum = parseInt(rawTraffic, 10) || 0;
+      const coreTokens = getSignificantTokens(rawTitle).filter(
+        (tk) => tk.length >= 3 && !/^\d+$/.test(tk)
+      );
+
+      if (coreTokens.length === 0 && rawTitle.length < 4) continue;
+
+      trends.push({
+        title: rawTitle,
+        traffic: trafficNum,
+        tokens: new Set(coreTokens)
+      });
+    }
+
+    cachedTrendsData = { fetchedAt: Date.now(), items: trends };
+    return trends;
+  } catch {
+    return cachedTrendsData.items || [];
+  }
+}
+
+/**
+ * Fetch current India Hindi Top Breaking wire to score market prominence (cached 10 mins)
+ */
+async function fetchMarketTopBreakingFeed(targetDate = null) {
+  const dateKey = String(targetDate || getIstDateString());
+  if (
+    cachedTopBreakingData.dateKey === dateKey &&
+    Date.now() - cachedTopBreakingData.fetchedAt < TRENDS_CACHE_TTL_MS &&
+    cachedTopBreakingData.items.length > 0
+  ) {
+    return cachedTopBreakingData.items;
+  }
+
+  try {
+    const items = await fetchRssItems('https://news.google.com/rss?hl=hi&gl=IN&ceid=IN:hi', targetDate);
+    const topSliced = items.slice(0, 15);
+    cachedTopBreakingData = { fetchedAt: Date.now(), dateKey, items: topSliced };
+    return topSliced;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Low-level RSS fetch with strict IST active-cycle guarantee & quality/junk filtering
  */
 async function fetchRssItems(query, targetDate) {
   try {
@@ -413,18 +607,15 @@ async function fetchRssItems(query, targetDate) {
       url = query;
     } else {
       let effectiveQuery = query;
-      const isExplicitDate = targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate);
-      const todayIso = new Date().toISOString().split('T')[0];
+      const bounds = getIstCycleBounds(targetDate);
 
-      if (isExplicitDate && targetDate !== todayIso) {
-        const d = new Date(targetDate);
-        const next = new Date(d);
-        next.setDate(next.getDate() + 1);
-        const prev = new Date(d);
-        prev.setDate(prev.getDate() - 1);
-        effectiveQuery += `+after:${prev.toISOString().split('T')[0]}+before:${next.toISOString().split('T')[0]}`;
+      if (bounds.isArchive) {
+        const d = new Date(`${bounds.targetDate}T00:00:00+05:30`);
+        const next = new Date(d.getTime() + 24 * 60 * 60 * 1000);
+        const prev = new Date(d.getTime() - 24 * 60 * 60 * 1000);
+        effectiveQuery += `+after:${getIstDateString(prev)}+before:${getIstDateString(next)}`;
       } else {
-        effectiveQuery += '+when:24h';
+        effectiveQuery += '+when:1d';
       }
 
       const encoded = encodeURIComponent(effectiveQuery).replace(/%2B/g, '+');
@@ -450,7 +641,8 @@ async function fetchRssItems(query, targetDate) {
     const itemMatches = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
     const results = [];
 
-    for (const rawItem of itemMatches) {
+    for (let idx = 0; idx < itemMatches.length; idx++) {
+      const rawItem = itemMatches[idx];
       const titleMatch = rawItem.match(/<title>([\s\S]*?)<\/title>/);
       const pubDateMatch = rawItem.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
       const sourceMatch = rawItem.match(/<source[^>]*>([\s\S]*?)<\/source>/);
@@ -462,7 +654,7 @@ async function fetchRssItems(query, targetDate) {
 
       const pubDate = pubDateMatch ? pubDateMatch[1] : '';
 
-      // STRICT 24-HOUR ROLLING VALIDATION: Discard stale and future-dated news!
+      // STRICT IST ACTIVE-CYCLE VALIDATION: Discard stale (>24h / older calendar days) and future-dated news!
       const freshness = validateItemFreshness(pubDate, targetDate);
       if (!freshness.isValid) {
         continue;
@@ -481,40 +673,41 @@ async function fetchRssItems(query, targetDate) {
 
       // Aggressively strip competitor prefixes, suffixes, and publisher tags
       headline = stripAllMediaChannelNames(headline);
+      if (!headline || headline.length < 18) continue;
 
-      // Extract real supporting facts/summary from RSS description snippet
+      // Google News RSS <description> contains an <ol><li><a>Headline</a> <font>Publisher</font></li>...</ol> multi-channel list!
+      // Strip all <font> publisher tags and related-article <ol> lists first so competitor channel names NEVER leak into snippet.
       let snippet = '';
       if (descMatch && descMatch[1]) {
-        const rawDescClean = decodeXmlEntities(descMatch[1])
-          .replace(/<[^>]+>/g, ' ')
-          .replace(/&nbsp;/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (rawDescClean.length > 20) {
-          snippet = stripAllMediaChannelNames(rawDescClean);
+        const decodedDesc = decodeXmlEntities(descMatch[1]);
+        const isGoogleNewsMultiOutletList = /<ol[\s>]/i.test(decodedDesc) || url.includes('news.google.com');
+        if (!isGoogleNewsMultiOutletList) {
+          const rawDescClean = decodedDesc
+            .replace(/<font[^>]*>[\s\S]*?<\/font>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (rawDescClean.length > 20 && calculateStorySimilarity(rawDescClean, headline) < 0.75) {
+            snippet = stripAllMediaChannelNames(rawDescClean);
+          }
         }
       }
-
-      // STRICT FILTER: Discard TV Live stream ads, vertical streaming apps, generic roundups, animal testing, and astrology
-      const JUNK_PROMOTIONAL_REGEX = /(?:live\s*tv|लाइव\s*टीवी|live\s*stream|लाइव\s*स्ट्रीम|vertical\s*format|वर्टिकल|school\s*assembly|स्कूल\s*असेंबली|शाम\s*की\s*बड़ी\s*खबरें|सुबह\s*की\s*बड़ी\s*खबरें|पढ़ें.*शाम\s*की|पढ़ें.*सुबह\s*की|rashifal|राशिफल|पंचांग|horoscope|kundali|superfast\s*100|nonstop\s*100|speed\s*news|न्यूज\s*फटाफट|फटाफट\s*खबरें|top\s*10\s*headlines|video:\s*|देखें\s*वीडियो|newscast\s*at|watch\s*hindi\s*breaking|free\s*live\s*tv|खरगोश|जानवरों\s*पर\s*परीक्षण|animal\s*testing|शौकीन|वायरल\s*वीडियो|viral\s*video|देसी\s*जुगाड़|अजब\s*गजब)/i;
 
       if (JUNK_PROMOTIONAL_REGEX.test(headline) || JUNK_PROMOTIONAL_REGEX.test(snippet)) {
         continue;
       }
 
-      // Classify verification level strictly:
-      // RSS items only provide a headline and short snippet, so they are always VERIFIED_LIMITED.
-      // VERIFIED_DETAILED is strictly reserved for full body text (>300 chars) from verified investigative sources.
-      const verificationStatus = 'VERIFIED_LIMITED';
-
       results.push({
         headline,
         source: sourceName || 'न्यूज़ डेस्क',
         pubDate,
+        hoursAgo: freshness.hoursAgo,
+        rssRank: idx + 1,
         relativeTime: formatRelativeTimeHindi(pubDate, targetDate),
         link: linkMatch ? linkMatch[1].trim() : '',
         snippet: snippet || '',
-        verificationStatus,
+        verificationStatus: 'VERIFIED_LIMITED',
         sourceEngine: 'GoogleNewsRSS'
       });
     }
@@ -535,7 +728,7 @@ export async function fetchGdeltNews(query, targetDate) {
     const cleanQ = encodeURIComponent(query.replace(/[^\w\s]/g, ' ').trim());
     if (!cleanQ) return [];
 
-    const url = `https://api.gdeltproject.org/api/v2/doc/doc?query=${cleanQ}&mode=artlist&format=json&maxrecords=8&sort=DateDesc`;
+    const url = `https://api.gdeltproject.org/api/v2/doc/doc?query=${cleanQ}&mode=artlist&format=json&maxrecords=8&timespan=24h&sort=DateDesc`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 3500);
 
@@ -556,7 +749,6 @@ export async function fetchGdeltNews(query, targetDate) {
 
     for (const a of articles) {
       if (!a.title) continue;
-      // Convert GDELT timestamp (e.g., 20261031T063000Z) to standard ISO
       let pubDate = '';
       if (a.seendate) {
         const m = String(a.seendate).match(/^(\d{4})(\d{2})(\d{2})T?(\d{2})?(\d{2})?(\d{2})?/);
@@ -568,10 +760,14 @@ export async function fetchGdeltNews(query, targetDate) {
       const freshness = validateItemFreshness(pubDate, targetDate);
       if (!freshness.isValid) continue;
 
+      const cleanHeadline = stripAllMediaChannelNames(a.title.trim());
+      if (!cleanHeadline || cleanHeadline.length < 18 || JUNK_PROMOTIONAL_REGEX.test(cleanHeadline)) continue;
+
       results.push({
-        headline: stripAllMediaChannelNames(a.title.trim()),
+        headline: cleanHeadline,
         source: a.domain || 'Global Wire',
         pubDate,
+        hoursAgo: freshness.hoursAgo,
         relativeTime: formatRelativeTimeHindi(pubDate, targetDate),
         link: a.url || '',
         snippet: stripAllMediaChannelNames(a.socialimage ? `Coverage via wire facts` : ''),
@@ -582,7 +778,6 @@ export async function fetchGdeltNews(query, targetDate) {
 
     return results;
   } catch {
-    // Fail silently — GDELT is non-blocking secondary wire
     return [];
   }
 }
@@ -659,7 +854,8 @@ function buildTargetedQueries(userPrompt = '', detectedTopic = 'GENERAL') {
     queries.push(
       'https://news.google.com/rss?hl=hi&gl=IN&ceid=IN:hi',
       'https://news.google.com/rss/headlines/section/topic/NATION?hl=hi&gl=IN&ceid=IN:hi',
-      'भारत देश की बड़ी खबरें राष्ट्रीय ब्रेकिंग'
+      'बिहार पटना राजनीति बड़ी खबरें ब्रेकिंग',
+      'नई दिल्ली संसद कैबिनेट भारत बड़ी खबरें'
     );
   } else {
     // General or Regional: Clean userPrompt to prevent conversational text like "wo bas" skewing RSS
@@ -764,8 +960,9 @@ export function parseSubtopicRatios(promptText = '', requestedSlotCount = 8) {
 }
 
 /**
- * Multi-Factor Event Deduplicator
- * Filters out duplicate headlines, canonical URL duplicates, and same-event reports using Jaccard similarity.
+ * Multi-Factor Event Deduplicator + Market Buzz Tracker
+ * Filters duplicate headlines, canonical URLs, and same-event reports while counting
+ * how many distinct outlets reported the same breaking event (`marketBuzzCount`).
  */
 export function deduplicateNewsArticles(articles = [], similarityThreshold = 0.45) {
   const uniqueList = [];
@@ -773,31 +970,139 @@ export function deduplicateNewsArticles(articles = [], similarityThreshold = 0.4
 
   for (const candidate of articles) {
     if (!candidate || !candidate.headline) continue;
+    const candSource = String(candidate.source || 'Wire').trim();
 
-    // 1. URL exact deduplication
     if (candidate.link) {
       const cleanUrl = candidate.link.split('?')[0].toLowerCase().trim();
       if (cleanUrl && seenUrls.has(cleanUrl)) continue;
       if (cleanUrl) seenUrls.add(cleanUrl);
     }
 
-    // 2. Exact normalized headline deduplication
     const normCand = normalizeTitleForComparison(candidate.headline);
-    const isExactDup = uniqueList.some(item => normalizeTitleForComparison(item.headline) === normCand);
-    if (isExactDup) continue;
-
-    // 3. Event-level semantic token overlap deduplication
-    const isSameEvent = uniqueList.some(item => {
-      const sim = calculateStorySimilarity(item.headline, candidate.headline);
-      return sim >= similarityThreshold;
+    const matchedExisting = uniqueList.find((item) => {
+      if (normalizeTitleForComparison(item.headline) === normCand) return true;
+      return calculateStorySimilarity(item.headline, candidate.headline) >= similarityThreshold;
     });
 
-    if (isSameEvent) continue;
+    if (matchedExisting) {
+      if (!matchedExisting._buzzSources) {
+        matchedExisting._buzzSources = new Set([matchedExisting.source || 'Wire']);
+      }
+      matchedExisting._buzzSources.add(candSource);
+      matchedExisting.marketBuzzCount = matchedExisting._buzzSources.size;
+      if (!matchedExisting.snippet && candidate.snippet) matchedExisting.snippet = candidate.snippet;
+      if (!matchedExisting.imageUrl && candidate.imageUrl) matchedExisting.imageUrl = candidate.imageUrl;
+      if (candidate.isLeadStory) matchedExisting.isLeadStory = true;
+      if (candidate.isTrending) matchedExisting.isTrending = true;
+      continue;
+    }
 
-    uniqueList.push(candidate);
+    const cloned = {
+      ...candidate,
+      marketBuzzCount: Number(candidate.marketBuzzCount) || 1
+    };
+    cloned._buzzSources = new Set([candSource]);
+    uniqueList.push(cloned);
   }
 
-  return uniqueList;
+  return uniqueList.map(({ _buzzSources, ...rest }) => rest);
+}
+
+/**
+ * Computes 4-Signal Importance Score (15 - 100) reflecting:
+ * 1) Portal public reach (views, likes, lead/trending flags)
+ * 2) Google India real-time public search trends
+ * 3) Market consensus buzz (multiple outlets covering same event + top stories rank)
+ * 4) Recency (last 2-6h boost) & story completeness
+ */
+export function computeStoryImportanceScore(item, { trends = [], topStories = [] } = {}) {
+  let score = 20;
+  const textBlob = `${item.headline || ''} ${item.subHeadline || ''} ${item.snippet || ''}`;
+  const itemTokens = new Set(getSignificantTokens(textBlob));
+
+  // Signal 1: Portal Public Reach & Engagement
+  if (item.sourceEngine === 'ReporterDatabase') score += 8;
+  if (item.isLeadStory) score += 32;
+  if (item.isTrending) score += 22;
+  const engagementBoost = Math.min(20, Math.floor((Number(item.viewsCount) || 0) / 50) + (Number(item.likesCount) || 0) * 2);
+  score += engagementBoost;
+
+  // Signal 2: Live Google India Search Trends match (strict entity match, zero false positives)
+  let trendMatched = '';
+  let trendTraffic = 0;
+  const lowerBlob = textBlob.toLowerCase();
+  for (const trend of trends) {
+    if (!trend?.tokens || trend.tokens.size === 0) continue;
+    let overlap = 0;
+    for (const tk of trend.tokens) {
+      if (itemTokens.has(tk)) overlap++;
+    }
+    const directPhraseMatch = trend.title.length >= 4 && lowerBlob.includes(trend.title.toLowerCase());
+    const minTokensNeeded = Math.min(2, trend.tokens.size);
+    if (directPhraseMatch || (overlap >= minTokensNeeded && overlap / trend.tokens.size >= 0.5)) {
+      if ((trend.traffic || 0) >= trendTraffic) {
+        trendMatched = trend.title;
+        trendTraffic = trend.traffic || 0;
+      }
+    }
+  }
+  if (trendMatched) {
+    score += 22;
+    if (trendTraffic >= 100000) score += 8;
+  }
+
+  // Signal 3: News Market Consensus & Breaking Prominence
+  const buzz = Number(item.marketBuzzCount) || 1;
+  if (buzz >= 4) score += 24;
+  else if (buzz === 3) score += 18;
+  else if (buzz === 2) score += 12;
+
+  const matchesTopWire = topStories.some(
+    (top) => calculateStorySimilarity(top.headline || '', item.headline || '') >= 0.35
+  );
+  if (matchesTopWire) score += 16;
+
+  if (item.rssRank && item.rssRank <= 3) score += 10;
+  else if (item.rssRank && item.rssRank <= 6) score += 5;
+
+  if (HIGH_IMPACT_BREAKING_REGEX.test(textBlob)) score += 10;
+
+  // Signal 4: Freshness & Completeness
+  const hours = typeof item.hoursAgo === 'number' ? item.hoursAgo : 12;
+  if (hours <= 2) score += 14;
+  else if (hours <= 6) score += 10;
+  else if (hours <= 12) score += 5;
+
+  if ((item.content || item.snippet || '').length >= 80) score += 6;
+  if (item.imageUrl) score += 4;
+
+  const finalScore = Math.max(15, Math.min(100, Math.round(score)));
+  return {
+    ...item,
+    importanceScore: finalScore,
+    trendMatched: trendMatched || item.trendMatched || '',
+    trendTraffic: trendTraffic || item.trendTraffic || 0
+  };
+}
+
+export async function scoreAndRankNewsArticles(articles = [], targetDate = null) {
+  if (!Array.isArray(articles) || articles.length === 0) return [];
+  const [trends, topStories] = await Promise.all([
+    fetchGoogleIndiaTrends(),
+    fetchMarketTopBreakingFeed(targetDate)
+  ]);
+
+  return articles
+    .map((item) => computeStoryImportanceScore(item, { trends, topStories }))
+    .sort((a, b) => {
+      if ((b.importanceScore || 0) !== (a.importanceScore || 0)) {
+        return (b.importanceScore || 0) - (a.importanceScore || 0);
+      }
+      if ((b.marketBuzzCount || 1) !== (a.marketBuzzCount || 1)) {
+        return (b.marketBuzzCount || 1) - (a.marketBuzzCount || 1);
+      }
+      return new Date(b.pubDate || 0).getTime() - new Date(a.pubDate || 0).getTime();
+    });
 }
 
 /**
@@ -837,34 +1142,50 @@ export async function fetchGoogleNewsRss(queryStr, maxItems = 12, targetDate = n
 }
 
 /**
- * Fetch recent published articles from internal Prisma database
+ * Fetch recent PUBLISHED articles from internal Prisma database strictly within the active IST edition cycle
  */
-export async function fetchDatabaseRecentArticles(categoryKeyword = '', limit = 5, targetDate = null) {
+export async function fetchDatabaseRecentArticles(categoryKeyword = '', limit = 6, targetDate = null) {
   try {
-    const whereClause = {};
-    if (categoryKeyword) {
+    const bounds = getIstCycleBounds(targetDate);
+    let publishedAtFilter;
+
+    if (bounds.isArchive) {
+      const startIst = new Date(`${bounds.targetDate}T00:00:00.000+05:30`);
+      const endIst = new Date(`${bounds.targetDate}T23:59:59.999+05:30`);
+      publishedAtFilter = { gte: startIst, lte: endIst };
+    } else {
+      const sortedDates = Array.from(bounds.allowedIstDates).sort();
+      const earliestIstStart = new Date(`${sortedDates[0]}T00:00:00.000+05:30`);
+      const effectiveMinMs = Math.max(bounds.minTimeMs || 0, earliestIstStart.getTime());
+      publishedAtFilter = {
+        gte: new Date(effectiveMinMs),
+        lte: new Date(bounds.maxTimeMs)
+      };
+    }
+
+    const whereClause = {
+      deletedAt: null,
+      status: 'PUBLISHED',
+      publishedAt: publishedAtFilter
+    };
+
+    if (categoryKeyword && !['FRONT_PAGE', 'GENERAL', 'CITY_LOCAL'].includes(categoryKeyword)) {
       whereClause.OR = [
-        { category: { contains: categoryKeyword } },
-        { subCategory: { contains: categoryKeyword } },
+        { category: { contains: categoryKeyword.toLowerCase() } },
+        { subCategory: { contains: categoryKeyword.toLowerCase() } },
         { title: { contains: categoryKeyword } }
       ];
     }
 
-    // Strictly enforce same-date boundary on database articles (zero stale/old articles)
-    const effectiveDate = targetDate || new Date().toISOString().split('T')[0];
-    const targetStart = new Date(effectiveDate);
-    targetStart.setHours(0, 0, 0, 0);
-    const targetEnd = new Date(effectiveDate);
-    targetEnd.setHours(23, 59, 59, 999);
-    whereClause.createdAt = {
-      gte: targetStart,
-      lte: targetEnd
-    };
-
     const dbArticles = await prisma.article.findMany({
       where: whereClause,
       take: limit,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [
+        { isLeadStory: 'desc' },
+        { isTrending: 'desc' },
+        { viewsCount: 'desc' },
+        { publishedAt: 'desc' }
+      ],
       select: {
         id: true,
         title: true,
@@ -873,22 +1194,46 @@ export async function fetchDatabaseRecentArticles(categoryKeyword = '', limit = 
         category: true,
         featuredImage: true,
         authorName: true,
+        isLeadStory: true,
+        isTrending: true,
+        viewsCount: true,
+        likesCount: true,
+        publishedAt: true,
         createdAt: true
       }
     });
 
-    return dbArticles.map((a, i) => ({
-      id: `db-${a.id || i + 1}`,
-      headline: stripAllMediaChannelNames(a.title),
-      subHeadline: stripAllMediaChannelNames(a.subHeadline || ''),
-      content: stripAllMediaChannelNames(a.content || ''),
-      category: a.category || 'विशेष',
-      imageUrl: a.featuredImage || '',
-      source: a.authorName || 'संपादकीय टीम',
-      relativeTime: formatRelativeTimeHindi(a.createdAt, targetDate),
-      verificationStatus: a.content && a.content.length > 50 ? 'VERIFIED_DETAILED' : 'VERIFIED_LIMITED',
-      sourceEngine: 'ReporterDatabase'
-    }));
+    const filtered = [];
+    for (let i = 0; i < dbArticles.length; i++) {
+      const a = dbArticles[i];
+      const pubTime = a.publishedAt || a.createdAt;
+      const freshness = validateItemFreshness(pubTime, targetDate);
+      if (!freshness.isValid) continue;
+
+      const cleanHeadline = stripAllMediaChannelNames(a.title);
+      if (!cleanHeadline || cleanHeadline.length < 18) continue;
+
+      filtered.push({
+        id: `db-${a.id || i + 1}`,
+        headline: cleanHeadline,
+        subHeadline: stripAllMediaChannelNames(a.subHeadline || ''),
+        content: stripAllMediaChannelNames(a.content || ''),
+        category: a.category || 'विशेष',
+        imageUrl: a.featuredImage || '',
+        source: a.authorName || 'वार्तिक संपादकीय डेस्क',
+        pubDate: new Date(pubTime).toISOString(),
+        hoursAgo: freshness.hoursAgo,
+        isLeadStory: Boolean(a.isLeadStory),
+        isTrending: Boolean(a.isTrending),
+        viewsCount: Number(a.viewsCount) || 0,
+        likesCount: Number(a.likesCount) || 0,
+        relativeTime: formatRelativeTimeHindi(pubTime, targetDate),
+        verificationStatus: a.content && a.content.length > 50 ? 'VERIFIED_DETAILED' : 'VERIFIED_LIMITED',
+        sourceEngine: 'ReporterDatabase'
+      });
+    }
+
+    return filtered;
   } catch (err) {
     console.warn('[RealtimeNews] Failed to query Prisma articles:', err.message);
     return [];
@@ -939,9 +1284,10 @@ export async function getRealtimeNewsForEpaper({
       }
     }
 
-    // Apply multi-factor deduplication to ensure zero duplicate events across subtopics
+    // Apply multi-factor deduplication + 4-signal Market Trend & Reach scoring
     const dedupedAllocated = deduplicateNewsArticles(allocatedStories);
-    const sanitizedAllocated = dedupedAllocated.map(it => ({
+    const rankedAllocated = await scoreAndRankNewsArticles(dedupedAllocated, targetDate);
+    const sanitizedAllocated = rankedAllocated.map(it => ({
       ...it,
       headline: stripAllMediaChannelNames(it.headline),
       subHeadline: stripAllMediaChannelNames(it.subHeadline || ''),
@@ -960,21 +1306,48 @@ export async function getRealtimeNewsForEpaper({
 
   // General / Single-topic fetch: Google RSS, GDELT (graceful secondary), and internal Database in parallel
   const [rssStories, gdeltStories, dbStories] = await Promise.all([
-    fetchGoogleNewsRss(queryStr, limit, targetDate),
+    fetchGoogleNewsRss(queryStr, Math.max(limit * 2, 18), targetDate),
     fetchGdeltNews(queryStr, targetDate),
-    fetchDatabaseRecentArticles(detectedTopic, 3, targetDate)
+    fetchDatabaseRecentArticles(detectedTopic, 6, targetDate)
   ]);
 
-  // Priority Merge: Internal Database first, then Google News RSS, then GDELT
+  // Priority Merge: Internal Database + Google News RSS + GDELT -> Multi-outlet dedup + Market-Trend Scoring
   const rawPool = [
     ...(dbStories || []),
     ...(rssStories || []),
     ...(gdeltStories || [])
   ];
 
-  // Apply multi-factor deduplication
   const combined = deduplicateNewsArticles(rawPool);
-  const finalStories = combined.slice(0, limit);
+  let filteredPool = combined;
+  const SPORTS_FILTER_REGEX = /\b(cricket|ipl|wpl|odi|t20|test match|bcci|kohli|rohit sharma|tendulkar|dhoni|kl rahul|wicket|century|batting|bowling|football|tennis|badminton)\b|क्रिकेट|वनडे|टी20|टेस्ट मैच|आईपीएल|सचिन तेंदुलकर|विराट कोहली|रोहित शर्मा|महेंद्र सिंह धोनी|केएल राहुल|विकेट|शतक|गेंदबाजी|बल्लेबाजी|खिलाड़ी|संन्यास/i;
+  const FRONT_LEAD_PRIORITY_REGEX = /बिहार|पटना|नई दिल्ली|दिल्ली|संसद|लोकसभा|राज्यसभा|कैबिनेट|सुप्रीम कोर्ट|हाईकोर्ट|पीएम मोदी|प्रधानमंत्री|मुख्यमंत्री|नीतीश|सम्राट|तेजस्वी|राहुल|चुनाव|राजनीति|सरकार|विधेयक|बजट|rbi|breaking|parliament|cabinet|bihar|patna|delhi/i;
+
+  // Front Page Guard: Exclude routine sports/cricket so Sports stays on its own page
+  if (detectedTopic === 'FRONT_PAGE') {
+    const nonSports = combined.filter((it) => !SPORTS_FILTER_REGEX.test(`${it.headline || ''} ${it.snippet || ''}`));
+    if (nonSports.length >= Math.min(limit, 5)) {
+      filteredPool = nonSports;
+    }
+  }
+
+  let ranked = await scoreAndRankNewsArticles(filteredPool, targetDate);
+
+  // Boost Bihar, Patna, New Delhi, India & Politics Lead Breaking stories AFTER base ranking on FRONT_PAGE
+  if (detectedTopic === 'FRONT_PAGE') {
+    ranked = ranked
+      .map((it) => {
+        const text = `${it.headline || ''} ${it.snippet || ''}`;
+        const leadBoost = FRONT_LEAD_PRIORITY_REGEX.test(text) ? 14 : 0;
+        return {
+          ...it,
+          importanceScore: Math.min(100, (Number(it.importanceScore) || 50) + leadBoost)
+        };
+      })
+      .sort((a, b) => (b.importanceScore || 0) - (a.importanceScore || 0));
+  }
+
+  const finalStories = ranked.slice(0, limit);
   const sanitizedFinal = finalStories.map(it => ({
     ...it,
     headline: stripAllMediaChannelNames(it.headline),

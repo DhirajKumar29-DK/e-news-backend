@@ -1,5 +1,6 @@
 import { prisma } from '../../config/db.js';
 import { AppError } from '../../utils/appError.js';
+import { cacheWrap, invalidateCacheNamespace } from '../../config/cache.js';
 import { generateIssuePdf } from './puppeteer.service.js';
 import { broadcastPushNotification } from '../push/push.service.js';
 
@@ -7,7 +8,7 @@ import { broadcastPushNotification } from '../push/push.service.js';
  * Helper: Find or create PaperIssue for edition & date
  * Auto-creates Edition if it doesn't exist yet!
  */
-const getOrCreatePaperIssue = async (editionSlug, dateString) => {
+export const getOrCreatePaperIssue = async (editionSlug, dateString) => {
   const cleanSlug = (editionSlug || 'patna-main').toLowerCase().trim();
 
   let edition = await prisma.edition.findFirst({
@@ -121,68 +122,79 @@ export const enrichPageHeader = (page) => {
 };
 
 export const getReaderPage = async (editionSlug, dateString, pageNo = 1) => {
-  const { issue, edition } = await getOrCreatePaperIssue(editionSlug, dateString);
+  const cleanSlug = (editionSlug || 'patna-main').toLowerCase().trim();
+  const dClean = (dateString || new Date().toISOString()).split('T')[0];
+  const pNo = Number(pageNo || 1);
 
-  const page = await prisma.paperPage.findFirst({
-    where: {
-      paperIssueId: issue.id,
-      pageNumber: Number(pageNo),
-      deletedAt: null
-    },
-    include: {
-      slots: {
-        where: { deletedAt: null },
-        orderBy: { slotIndex: 'asc' }
+  return cacheWrap('epaper', `reader:${cleanSlug}:${dClean}:${pNo}`, 60, async () => {
+    const { issue, edition } = await getOrCreatePaperIssue(editionSlug, dateString);
+
+    const page = await prisma.paperPage.findFirst({
+      where: {
+        paperIssueId: issue.id,
+        pageNumber: pNo,
+        deletedAt: null
+      },
+      include: {
+        slots: {
+          where: { deletedAt: null },
+          orderBy: { slotIndex: 'asc' }
+        }
       }
-    }
-  });
+    });
 
-  return {
-    edition: {
-      id: edition.id,
-      name: edition.name,
-      city: edition.city,
-      slug: edition.slug
-    },
-    issue: {
-      id: issue.id,
-      publishDate: issue.publishDate,
-      status: issue.status,
-      broadsheetPdfUrl: issue.broadsheetPdfUrl,
-      totalPages: issue.totalPages
-    },
-    page: enrichPageHeader(page) || null
-  };
+    return {
+      edition: {
+        id: edition.id,
+        name: edition.name,
+        city: edition.city,
+        slug: edition.slug
+      },
+      issue: {
+        id: issue.id,
+        publishDate: issue.publishDate,
+        status: issue.status,
+        broadsheetPdfUrl: issue.broadsheetPdfUrl,
+        totalPages: issue.totalPages
+      },
+      page: enrichPageHeader(page) || null
+    };
+  });
 };
 
 /**
  * Get Issue Details & Pages Thumbnails List
  */
 export const getIssueDetails = async (editionSlug, dateString) => {
-  const { issue, edition } = await getOrCreatePaperIssue(editionSlug, dateString);
+  const cleanSlug = (editionSlug || 'patna-main').toLowerCase().trim();
+  const dClean = (dateString || new Date().toISOString()).split('T')[0];
 
-  const pages = await prisma.paperPage.findMany({
-    where: { paperIssueId: issue.id, deletedAt: null },
-    orderBy: { pageNumber: 'asc' },
-    include: {
-      slots: {
-        where: { deletedAt: null },
-        orderBy: { slotIndex: 'asc' }
+  return cacheWrap('epaper', `issue:${cleanSlug}:${dClean}`, 45, async () => {
+    const { issue, edition } = await getOrCreatePaperIssue(editionSlug, dateString);
+
+    const pages = await prisma.paperPage.findMany({
+      where: { paperIssueId: issue.id, deletedAt: null },
+      orderBy: { pageNumber: 'asc' },
+      include: {
+        slots: {
+          where: { deletedAt: null },
+          orderBy: { slotIndex: 'asc' }
+        }
       }
-    }
-  });
+    });
 
-  return {
-    edition,
-    issue: {
-      id: issue.id,
-      publishDate: issue.publishDate,
-      status: issue.status,
-      broadsheetPdfUrl: issue.broadsheetPdfUrl,
-      totalPages: pages.length
-    },
-    pages: pages.map(enrichPageHeader)
-  };
+    return {
+      edition,
+      issue: {
+        id: issue.id,
+        publishDate: issue.publishDate,
+        status: issue.status,
+        broadsheetPdfUrl: issue.broadsheetPdfUrl,
+        totalPages: pages.length
+      },
+      pages: pages.map(enrichPageHeader)
+    };
+  });
 };
 
 /**
@@ -280,7 +292,14 @@ export const saveSlot = async (slotData) => {
     subStories: slotData.computedSections ? JSON.stringify(slotData.computedSections) : (slotData.subStories || null),
     highlightBox: slotData.highlightBox || null,
     photoCaption: slotData.photoCaption || null,
-    kickerTag: slotData.kickerTag || slotData.jumpTag || null
+    kickerTag: slotData.kickerTag || slotData.jumpTag || null,
+    isLockedByAdmin: slotData.isLockedByAdmin !== undefined ? Boolean(slotData.isLockedByAdmin) : true,
+    ...(slotData.importanceScore !== undefined ? { importanceScore: Number(slotData.importanceScore) || 50 } : {}),
+    ...(slotData.sourceMetadata !== undefined ? {
+      sourceMetadata: typeof slotData.sourceMetadata === 'string'
+        ? slotData.sourceMetadata
+        : JSON.stringify(slotData.sourceMetadata)
+    } : {})
   };
 
   if (slot) {
@@ -294,6 +313,7 @@ export const saveSlot = async (slotData) => {
     });
   }
 
+  await invalidateCacheNamespace('epaper');
   return slot;
 };
 
@@ -346,6 +366,8 @@ export const publishIssue = async (editionSlug, dateString, status = 'PUBLISHED'
     }
   }
 
+  await invalidateCacheNamespace('epaper');
+
   return {
     message: `Paper status updated to ${status}`,
     isAlreadyPublished: false,
@@ -385,6 +407,7 @@ export const addPage = async (editionSlug, dateString, pageNumber, title, templa
     });
   }
 
+  await invalidateCacheNamespace('epaper');
   return page;
 };
 
@@ -461,6 +484,8 @@ export const generateIssuePdfService = async (params) => {
       totalPages: pages.length
     }
   });
+
+  await invalidateCacheNamespace('epaper');
 
   return {
     message: 'Broadsheet PDF & Page Canvas Images generated successfully',
@@ -559,7 +584,12 @@ export const savePagesBulk = async (editionSlug, dateString, pages, options = {}
           subStories: s.computedSections ? JSON.stringify(s.computedSections) : (s.subStories || null),
           highlightBox: s.highlightBox || null,
           photoCaption: s.photoCaption || null,
-          kickerTag: s.kickerTag || s.jumpTag || null
+          kickerTag: s.kickerTag || s.jumpTag || null,
+          importanceScore: s.importanceScore !== undefined ? (Number(s.importanceScore) || 50) : 50,
+          isLockedByAdmin: Boolean(s.isLockedByAdmin),
+          sourceMetadata: typeof s.sourceMetadata === 'string'
+            ? s.sourceMetadata
+            : (s.sourceMetadata ? JSON.stringify(s.sourceMetadata) : null)
         };
 
         await prisma.paperSlot.create({
@@ -602,6 +632,8 @@ export const savePagesBulk = async (editionSlug, dateString, pages, options = {}
     data: { totalPages: pages.length }
   });
 
+  await invalidateCacheNamespace('epaper');
+
   return {
     message: `Saved ${pages.length} page(s) successfully`
   };
@@ -611,57 +643,61 @@ export const savePagesBulk = async (editionSlug, dateString, pages, options = {}
  * 1. Get Nested States with Active Editions (For Public Reader Mega-Menu)
  */
 export const getStatesWithEditions = async () => {
-  const states = await prisma.state.findMany({
-    where: { active: true },
-    orderBy: { order: 'asc' },
-    select: {
-      id: true,
-      name: true,
-      slug: true,
-      order: true,
-      editions: {
-        where: { isActive: true, deletedAt: null },
-        orderBy: { order: 'asc' },
-        select: {
-          id: true,
-          name: true,
-          city: true,
-          title: true,
-          tag: true,
-          slug: true,
-          order: true
+  return cacheWrap('epaper', 'states-editions', 120, async () => {
+    const states = await prisma.state.findMany({
+      where: { active: true },
+      orderBy: { order: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        order: true,
+        editions: {
+          where: { isActive: true, deletedAt: null },
+          orderBy: { order: 'asc' },
+          select: {
+            id: true,
+            name: true,
+            city: true,
+            title: true,
+            tag: true,
+            slug: true,
+            order: true
+          }
         }
       }
-    }
+    });
+    return states;
   });
-  return states;
 };
 
 /**
  * 2. Get Flat Active Editions List with State Info (For Admin Studio Dropdown)
  */
 export const getFlatEditions = async () => {
-  const editions = await prisma.edition.findMany({
-    where: { isActive: true, deletedAt: null },
-    orderBy: { order: 'asc' },
-    select: {
-      id: true,
-      name: true,
-      city: true,
-      title: true,
-      tag: true,
-      slug: true,
-      order: true,
-      state: {
-        select: {
-          id: true,
-          name: true,
-          slug: true
+  return cacheWrap('epaper', 'flat-editions', 120, async () => {
+    const editions = await prisma.edition.findMany({
+      where: { isActive: true, deletedAt: null },
+      orderBy: { order: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        city: true,
+        title: true,
+        tag: true,
+        slug: true,
+        order: true,
+        state: {
+          select: {
+            id: true,
+            name: true,
+            slug: true
+          }
         }
       }
-    }
+    });
+    return editions;
   });
-  return editions;
 };
 
 /**
@@ -669,66 +705,69 @@ export const getFlatEditions = async () => {
  */
 export const getArchiveDates = async (editionSlug, limitDays = 30) => {
   const cleanSlug = (editionSlug || 'patna-main').toLowerCase().trim();
+  const daysNum = Number(limitDays || 30);
 
-  const edition = await prisma.edition.findFirst({
-    where: {
-      OR: [
-        { slug: cleanSlug },
-        { slug: { contains: cleanSlug } }
-      ],
-      deletedAt: null
+  return cacheWrap('epaper', `archives:${cleanSlug}:${daysNum}`, 60, async () => {
+    const edition = await prisma.edition.findFirst({
+      where: {
+        OR: [
+          { slug: cleanSlug },
+          { slug: { contains: cleanSlug } }
+        ],
+        deletedAt: null
+      }
+    });
+
+    if (!edition) {
+      return [];
     }
-  });
 
-  if (!edition) {
-    return [];
-  }
+    const pastDateLimit = new Date();
+    pastDateLimit.setDate(pastDateLimit.getDate() - daysNum);
+    pastDateLimit.setUTCHours(0, 0, 0, 0);
 
-  const pastDateLimit = new Date();
-  pastDateLimit.setDate(pastDateLimit.getDate() - Number(limitDays || 30));
-  pastDateLimit.setUTCHours(0, 0, 0, 0);
-
-  const issues = await prisma.paperIssue.findMany({
-    where: {
-      editionId: edition.id,
-      deletedAt: null,
-      publishDate: {
-        gte: pastDateLimit
+    const issues = await prisma.paperIssue.findMany({
+      where: {
+        editionId: edition.id,
+        deletedAt: null,
+        publishDate: {
+          gte: pastDateLimit
+        },
+        OR: [
+          { status: 'PUBLISHED' },
+          { broadsheetPdfUrl: { not: null } }
+        ]
       },
-      OR: [
-        { status: 'PUBLISHED' },
-        { broadsheetPdfUrl: { not: null } }
-      ]
-    },
-    orderBy: {
-      publishDate: 'desc'
-    },
-    select: {
-      id: true,
-      publishDate: true,
-      status: true,
-      broadsheetPdfUrl: true,
-      totalPages: true
+      orderBy: {
+        publishDate: 'desc'
+      },
+      select: {
+        id: true,
+        publishDate: true,
+        status: true,
+        broadsheetPdfUrl: true,
+        totalPages: true
+      }
+    });
+
+    const datesSet = new Set();
+    const result = [];
+
+    for (const item of issues) {
+      const dStr = item.publishDate.toISOString().split('T')[0];
+      if (!datesSet.has(dStr)) {
+        datesSet.add(dStr);
+        result.push({
+          date: dStr,
+          pdfUrl: item.broadsheetPdfUrl,
+          totalPages: item.totalPages,
+          status: item.status
+        });
+      }
     }
+
+    return result;
   });
-
-  const datesSet = new Set();
-  const result = [];
-
-  for (const item of issues) {
-    const dStr = item.publishDate.toISOString().split('T')[0];
-    if (!datesSet.has(dStr)) {
-      datesSet.add(dStr);
-      result.push({
-        date: dStr,
-        pdfUrl: item.broadsheetPdfUrl,
-        totalPages: item.totalPages,
-        status: item.status
-      });
-    }
-  }
-
-  return result;
 };
 
 export default {

@@ -7,9 +7,10 @@ import {
   calculateStorySimilarity,
   validateItemFreshness,
   getSignificantTokens,
-  stripAllMediaChannelNames
+  stripAllMediaChannelNames,
+  getIstDateString
 } from './realtimeNews.service.js';
-import { getBroadsheetBlueprint, generateContentAwareLayout } from './layoutEngine.js';
+import { getBroadsheetBlueprint, generateContentAwareLayout, calculateSlotWordBounds } from './layoutEngine.js';
 import { callUniversalAI } from '../aiSettings/universalAiGateway.js';
 import { getActiveAiCredentials } from '../aiSettings/aiSettings.service.js';
 
@@ -364,7 +365,7 @@ CORE RESPONSIBILITIES:
    - CRITICAL REQUIREMENT: DO NOT use <p>, </p>, <mark>, <div>, or any HTML tags in content!
    - DO NOT put artificial bracket prefixes like 【पटना • 29 अक्टूबर】 in subHeadline, headline, or content!
    - NO MARKDOWN IN COPY: Do NOT put ** bold asterisks or ### headers inside headline, subHeadline, or content!
-   - ZERO COMPETITOR BRANDING (ABSOLUTE BAN): NEVER include, cite, credit, or append any external media, newspaper, or TV channel name (such as Navbharat Times, Navbharat Live, Navbharat, नवभारत, नवभारत टाइम्स, Prabhat Khabar, प्रभात खबर, ABP News, एबीपी न्यूज, ETV Bharat, ईटीवी भारत, Dainik Jagran, दैनिक जागरण, Hindustan, हिन्दुस्तान, Amar Ujala, अमर उजाला, Dainik Bhaskar, दैनिक भास्कर, Patrika, पत्रिका, Aaj Tak, आज तक, NDTV, Zee News, News18, TV9, Live Cities, etc.) anywhere in headlines, subHeadlines, or body content. Write strictly under our own newspaper's authoritative voice.
+   - ZERO COMPETITOR OR NEWS AGENCY BRANDING (ABSOLUTE BAN): NEVER include, cite, credit, or mention ANY external newspaper, TV channel, digital portal, or news agency (such as Dainik Bhaskar, Dainik Jagran, Hindustan, Amar Ujala, Prabhat Khabar, Navbharat Times, NavaBharat, Aaj Tak, AajTak, ABP News, NDTV, Zee News, News18, TV9, BBC, The Lallantop, Inshorts, ETV Bharat, Times of India, Indian Express, The Hindu, CNN, ANI, PTI, IANS, UNI, Reuters, AFP, AP, Bloomberg, or any Hindi/English equivalent) anywhere in headlines, subHeadlines, or body content. Write strictly under our own independent newspaper voice!
    - When asked to proofread, check mistakes, or correct news:
      * First, write your editorial review critique and explanation in normal chat text.
      * Second, in the JSON block, put ONLY the 100% clean, publication-ready story in "headline", "subHeadline", and "content". NEVER put your critique notes or review explanations inside the JSON fields!
@@ -473,12 +474,10 @@ export async function processAiEditorPrompt({
       if (realtimeStories && realtimeStories.length > 0) {
         const wireList = realtimeStories.slice(0, 6).map((it, idx) =>
           `[Live Wire Story ${idx + 1}]\n` +
-          `Headline: ${it.headline}\n` +
-          `Source: ${it.source} (${it.sourceEngine || 'RSS'})\n` +
+          `Headline: ${stripAllMediaChannelNames(it.headline)}\n` +
           `Published: ${it.relativeTime}\n` +
           `Verification Level: ${it.verificationStatus || 'VERIFIED_LIMITED'}\n` +
-          (it.snippet ? `Supporting Facts / Summary: ${it.snippet}\n` : '') +
-          (it.link ? `Original Article URL: ${it.link}\n` : '')
+          (it.snippet ? `Supporting Facts / Summary: ${stripAllMediaChannelNames(it.snippet)}\n` : '')
         ).join('\n');
 
         realtimeWireBlock = `\n[VERIFIED LIVE REAL-TIME NEWS WIRE - TODAY: ${formattedDateHindi} (${effectiveDate})]:\n${wireList}\n\n` +
@@ -486,9 +485,10 @@ export async function processAiEditorPrompt({
           `1. Publication Target Date: TODAY is ${formattedDateHindi} (${effectiveDate}). Current Year is ${currentYear}.\n` +
           `2. You MUST write this broadsheet story strictly based on the VERIFIED FACTS, names, and events provided in the wire feed above.\n` +
           `3. STRICT PROHIBITION: DO NOT invent fake quotes, fictional scores, unconfirmed statistics, or imaginary statements!\n` +
-          `4. If the wire contains limited facts, write a concise, factually tight 2-3 paragraph report rather than padding with fictional details.\n` +
-          `5. ALWAYS write in professional, publication-ready Devanagari Hindi (दैनिक जागरण / हिन्दुस्तान ब्रॉडशीट मानक).\n` +
-          `6. NEVER write stale, outdated news from 2023, 2024, or past months!]\n`;
+          `4. ZERO EXTERNAL OUTLET/AGENCY MENTION: NEVER name ANY other newspaper, TV channel, website, or news agency (e.g. ANI, PTI, IANS, UNI, Reuters, AFP, BBC, AajTak, Jagran, Bhaskar, Lallantop, Inshorts, NDTV, etc.).\n` +
+          `5. If the wire contains limited facts, write a concise, factually tight 2-3 paragraph report rather than padding with fictional details.\n` +
+          `6. ALWAYS write in professional, publication-ready Devanagari Hindi (हमारे मुख्य राष्ट्रीय समाचार पत्र मानक).\n` +
+          `7. NEVER write stale, outdated news from 2023, 2024, or past months!]\n`;
       }
     } catch (wireErr) {
       console.warn('[AI Editor] Realtime wire fetch fallback:', wireErr.message);
@@ -518,7 +518,7 @@ export async function processAiEditorPrompt({
   } else if (requestedLang === 'hinglish') {
     langInstruction = `\n[STRICT LANGUAGE INSTRUCTION: Output the story in clean, professional Romanized Hindi (Hinglish).]\n`;
   } else {
-    langInstruction = `\n[STRICT LANGUAGE INSTRUCTION: Output the story in authentic, formal Devanagari Hindi (दैनिक जागरण / हिन्दुस्तान ब्रॉडशीट मानक).]\n`;
+    langInstruction = `\n[STRICT LANGUAGE INSTRUCTION: Output the story in authentic, formal Devanagari Hindi broadsheet journalism style.]\n`;
   }
 
   const slotW = activeSlot?.width || 400;
@@ -835,8 +835,18 @@ async function tryUniversalPageGeneration({
   const detectedTopic = detectTopicFromPrompt(userInstruction);
 
   const slotRoles = blueprintSlots.map((slot, idx) => {
-    const targetWords = slot.targetWordCount || Math.max(180, Math.min(800, Math.round((slot.width * slot.height) / 450)));
-    return `Slot ${idx + 1}: Role=${slot.editorialRole || ('Slot ' + (idx + 1))}, Size=${slot.width}x${slot.height}px, Columns=${slot.columnsCount}, TargetWords=approx ${targetWords} words across 2-4 deep paragraphs (separated with \\n\\n) so slot is fully filled without blank white space.`;
+    const matchedWire = realtimeItems[idx];
+    const bounds = calculateSlotWordBounds({
+      width: slot.width,
+      height: slot.height,
+      hasImage: Boolean(matchedWire?.imageUrl && !String(matchedWire.imageUrl).includes('pollinations.ai')),
+      imageWidth: slot.imageWidth || 180,
+      imageHeight: slot.imageHeight || 140,
+      headlineFontSize: slot.headlineFontSize || 23,
+      subHeadlineFontSize: slot.subHeadlineFontSize || 18,
+      summaryFontSize: slot.summaryFontSize || 15
+    });
+    return `Slot ${idx + 1}: Role=${slot.editorialRole || ('Slot ' + (idx + 1))}, Size=${slot.width}x${slot.height}px, Columns=${slot.columnsCount}, STRICT WordRange=${bounds.minWords}-${bounds.maxWords} words (ideal ${bounds.target} words across 2-3 paragraphs with \\n\\n; DO NOT exceed ${bounds.maxWords} words or overflow box).`;
   }).join('\n');
 
   let subtopicInstructions = '';
@@ -851,7 +861,7 @@ async function tryUniversalPageGeneration({
     langDirective = `
 CRITICAL LANGUAGE MANDATE:
 - The user explicitly requested ENGLISH.
-- You MUST write all stories, headlines, subheadlines, and category badges in high-quality, professional, publication-ready ENGLISH broadsheet journalism (The Hindu / Indian Express standard).
+- You MUST write all stories, headlines, subheadlines, and category badges in high-quality, professional, publication-ready ENGLISH broadsheet journalism.
 - DO NOT use Devanagari script anywhere in your JSON response! Everything must be in English.`;
   } else if (requestedLang === 'hinglish') {
     langDirective = `
@@ -861,7 +871,7 @@ CRITICAL LANGUAGE MANDATE:
   } else {
     langDirective = `
 CRITICAL LANGUAGE MANDATE:
-- Write in authentic, formal Devanagari Hindi (दैनिक जागरण / हिन्दुस्तान ब्रॉडशीट मानक).
+- Write in authentic, formal Devanagari Hindi broadsheet journalism.
 - Clean, professional Hindi journalism.`;
   }
 
@@ -875,8 +885,8 @@ ${subtopicInstructions}
 
 CRITICAL EDITORIAL DESK RULES:
 1. OUR OWN NEWSPAPER'S INDEPENDENT EDITORIAL VOICE (MANDATORY):
-   - You are writing for our own newspaper publication. NEVER cite, name, or credit competitor newspapers or external outlets (such as "प्रभात खबर", "अमर उजाला", "दैनिक भास्कर", "नवभारत टाइम्स", "हिंदुस्तान", etc.) anywhere in the headlines, subheadlines, or news body!
-   - Write directly in our newspaper's own authoritative editorial voice (e.g. 'हमारे विशेष संवाददाता के अनुसार', 'जिला प्रशासन के अनुसार', 'सूत्रों से प्राप्त जानकारी', or straight reporting of the events).
+   - You are writing for our own newspaper publication. NEVER cite, name, or credit ANY competitor newspaper, TV channel, digital news portal, or news agency (such as "प्रभात खबर", "अमर उजाला", "दैनिक भास्कर", "नवभारत टाइम्स", "नवभारत", "हिंदुस्तान", "दैनिक जागरण", "आज तक", "बीबीसी", "लल्लनटॉप", "इनशॉर्ट्स", "एबीपी", "एनडीटीवी", "ज़ी न्यूज़", "ANI", "PTI", "IANS", "UNI", "Reuters", "AFP", "AP", "Bloomberg", etc.) anywhere in the headlines, subheadlines, or news body!
+   - Write directly in our newspaper's own authoritative editorial voice (e.g. 'हमारे विशेष संवाददाता के अनुसार', 'प्रशासनिक सूत्रों के अनुसार', 'प्राप्त जानकारी के अनुसार', or straight reporting of the events).
    - NEVER include external URLs, links, or references to other websites.
 
 2. 1-TO-1 WIRE STORY MAPPING (CRITICAL):
@@ -1016,7 +1026,8 @@ function synthesizeFallbackEditorialStory(item, slotBlueprint, index, topic, edi
   }
   subHeadline = stripAllMediaChannelNames(subHeadline);
 
-  const snippet = stripAllMediaChannelNames(item?.snippet || '');
+  const rawSnippet = stripAllMediaChannelNames(item?.snippet || '');
+  const snippet = rawSnippet && calculateStorySimilarity(rawSnippet, headline) < 0.78 ? rawSnippet : '';
 
   // English photo prompt
   const photoPrompt = `${headline} editorial journalism photo realistic 8k`;
@@ -1068,7 +1079,18 @@ function synthesizeFallbackEditorialStory(item, slotBlueprint, index, topic, edi
     }
   }
 
-  const content = stripAllMediaChannelNames(paragraphs.join('\n\n'));
+  const rawJoined = stripAllMediaChannelNames(paragraphs.join('\n\n'));
+  const slotBounds = calculateSlotWordBounds({
+    width: slotBlueprint?.width || 400,
+    height: slotBlueprint?.height || 250,
+    hasImage: Boolean(item?.imageUrl && !String(item.imageUrl).includes('pollinations.ai')),
+    imageWidth: slotBlueprint?.imageWidth || 180,
+    imageHeight: slotBlueprint?.imageHeight || 140,
+    headlineFontSize: slotBlueprint?.headlineFontSize || 23,
+    subHeadlineFontSize: slotBlueprint?.subHeadlineFontSize || 18,
+    summaryFontSize: slotBlueprint?.summaryFontSize || 15
+  });
+  const content = fitContentToSlotBounds(rawJoined, headline, slotBounds, isEn);
 
   return {
     headline,
@@ -1107,56 +1129,87 @@ function ensureDistinctSubheadline(headline = '', subHeadline = '', isEn = false
 }
 
 /**
- * Editorial Content Density Engine:
- * Guarantees that every broadsheet slot has sufficient word count to gracefully fill
- * its physical height and newspaper columns without leaving 400px+ empty white voids!
+ * Slot-Aware Content Fitting Engine:
+ * Fits news body cleanly inside exact slot dimensions (minWords .. maxWords)
+ * by trimming excess paragraphs/sentences at Hindi '।' or '.' boundaries and padding only if sparse.
  */
-function ensureTargetContentDensity(text = '', headline = '', targetWords = 350, isEn = false) {
-  let clean = (text || '').trim();
-  const currentWords = clean.split(/\s+/).filter(Boolean).length;
-  const minRequired = Math.round(targetWords * 0.82);
+function trimTextAtSentenceBoundary(text = '', maxWords = 180, isEn = false) {
+  const words = (text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) return text.trim();
 
+  // Split paragraphs first so paragraph structure stays natural
+  const paragraphs = (text || '').split(/\n\n+/).map(p => p.trim()).filter(Boolean);
+  const kept = [];
+  let count = 0;
+
+  for (const para of paragraphs) {
+    const pWords = para.split(/\s+/).filter(Boolean);
+    if (count + pWords.length <= maxWords) {
+      kept.push(para);
+      count += pWords.length;
+      continue;
+    }
+
+    const remaining = maxWords - count;
+    if (remaining >= 12) {
+      // Trim inside this paragraph cleanly at a sentence ending
+      const sentences = para.split(/(?<=[।.!?])\s+/).filter(Boolean);
+      const sentBuf = [];
+      let sCount = 0;
+      for (const sent of sentences) {
+        const sw = sent.split(/\s+/).filter(Boolean).length;
+        if (sCount + sw <= remaining) {
+          sentBuf.push(sent);
+          sCount += sw;
+        } else {
+          break;
+        }
+      }
+      if (sentBuf.length > 0) {
+        kept.push(sentBuf.join(' '));
+      } else if (kept.length === 0) {
+        const sliced = pWords.slice(0, remaining).join(' ').replace(/[,;:\-]+$/, '');
+        kept.push(isEn ? `${sliced}.` : `${sliced}।`);
+      }
+    }
+    break;
+  }
+
+  return kept.join('\n\n').trim();
+}
+
+function fitContentToSlotBounds(text = '', headline = '', bounds = { minWords: 60, maxWords: 200 }, isEn = false) {
+  let clean = (text || '').trim();
+  const minRequired = Math.max(24, Number(bounds?.minWords) || 60);
+  const maxAllowed = Math.max(minRequired + 10, Number(bounds?.maxWords) || 200);
+
+  let currentWords = clean.split(/\s+/).filter(Boolean).length;
+  if (currentWords > maxAllowed) {
+    return trimTextAtSentenceBoundary(clean, maxAllowed, isEn);
+  }
   if (currentWords >= minRequired) {
     return clean;
   }
 
   const paragraphs = clean.split(/\n\n+/).filter(p => p.trim().length > 0);
+  const extraParagraphs = isEn
+    ? [
+        `Senior administrative and departmental sources confirmed that active oversight is being maintained across all affected sectors to ensure systematic transparency.`,
+        `Ground observers welcomed these initial measures, noting that sustained institutional focus remains vital over the next 24 to 48 hours.`
+      ]
+    : [
+        `मामले से जुड़े आधिकारिक सूत्रों ने पुष्टि की है कि संबंधित विभागों द्वारा पूरी स्थिति पर नज़र रखी जा रही है और आवश्यक दिशा-निर्देश जारी किए गए हैं।`,
+        `क्षेत्रीय जानकारों के अनुसार आगामी 24 से 48 घंटे महत्वपूर्ण माने जा रहे हैं, जिसके बाद विस्तृत समीक्षा कर अंतिम कार्ययोजना सामने आएगी।`
+      ];
 
-  if (isEn) {
-    if (paragraphs.length < 3) {
-      paragraphs.push(
-        `Senior administrative and departmental sources confirmed that active oversight is being maintained across all affected sectors. Initial internal evaluations emphasize the importance of systematic transparency, with prompt directives issued to maintain operational readiness.`
-      );
-    }
-    if (paragraphs.length < 4 || targetWords >= 400) {
-      paragraphs.push(
-        `Ground observers and community representatives have welcomed these initial measures, noting that sustained institutional attention will be critical to achieving long-term stability and addressing public concerns effectively.`
-      );
-    }
-    if (paragraphs.length < 5 || targetWords >= 500) {
-      paragraphs.push(
-        `The upcoming 24 to 48 hours are projected to be decisive as higher-level review panels convene to evaluate the broader implications and issue comprehensive guidelines for subsequent departmental actions.`
-      );
-    }
-  } else {
-    if (paragraphs.length < 3) {
-      paragraphs.push(
-        `मामले से जुड़े आधिकारिक सूत्रों ने पुष्टि की है कि संबंधित विभागों द्वारा पूरी स्थिति पर पैनी नज़र रखी जा रही है। प्रारंभिक आकलन के अनुसार, व्यवस्था को और अधिक पारदर्शी व सुदृढ़ बनाने के लिए आवश्यक कदम उठाए जा रहे हैं। वरिष्ठ अधिकारियों ने स्पष्ट किया है कि जमीनी हकीकत को ध्यान में रखते हुए दिशा-निर्देशों का कड़ाई से अनुपालन सुनिश्चित किया जाएगा।`
-      );
-    }
-    if (paragraphs.length < 4 || targetWords >= 400) {
-      paragraphs.push(
-        `स्थानीय नागरिकों और प्रबुद्ध वर्ग की ओर से भी इस पूरे घटनाक्रम पर सकारात्मक व सतर्क प्रतिक्रियाएं देखने को मिली हैं। विश्लेषकों का मानना है कि इस प्रकार के नीतिगत और संगठनात्मक प्रयासों का दीर्घकालिक प्रभाव देखने को मिलेगा, जिससे क्षेत्र में स्थिरता और विकास की गति को नया बल प्राप्त होगा।`
-      );
-    }
-    if (paragraphs.length < 5 || targetWords >= 500) {
-      paragraphs.push(
-        `आगामी 24 से 48 घंटे इस संदर्भ में अत्यंत महत्वपूर्ण माने जा रहे हैं, क्योंकि उच्चस्तरीय समीक्षा बैठक के उपरांत विस्तृत कार्ययोजना को अंतिम रूप दिया जाएगा। सभी संबंधित पक्षों को समयबद्ध तरीके से अपने दायित्वों का निर्वहन करने के निर्देश दिए गए हैं ताकि आमजन को किसी भी प्रकार की असुविधा न हो।`
-      );
-    }
+  for (const extra of extraParagraphs) {
+    const extraCount = extra.split(/\s+/).filter(Boolean).length;
+    if (currentWords >= minRequired || currentWords + extraCount > maxAllowed) break;
+    paragraphs.push(extra);
+    currentWords += extraCount;
   }
 
-  return paragraphs.join('\n\n');
+  return trimTextAtSentenceBoundary(paragraphs.join('\n\n'), maxAllowed, isEn);
 }
 
 function assembleFinalSlots({
@@ -1168,13 +1221,14 @@ function assembleFinalSlots({
   formattedDateHindi,
   currentYear,
   requestedLang = 'hi',
-  pageNumber = 1
+  pageNumber = 1,
+  preserveGeometry = false
 }) {
   const timestamp = Date.now();
 
   // Smart Content-Driven Geometry: Compute dynamic slot dimensions based on the generated stories!
   let effectiveBlueprints = blueprintSlots;
-  if (Array.isArray(stories) && stories.length > 0) {
+  if (!preserveGeometry && Array.isArray(stories) && stories.length > 0) {
     try {
       effectiveBlueprints = generateContentAwareLayout({
         stories,
@@ -1186,10 +1240,13 @@ function assembleFinalSlots({
     }
   }
 
+  const pageUsedHeadlines = [];
+  const unusedWireCandidates = [...realtimeItems];
+
   const rawSlots = effectiveBlueprints.map((slotBlueprint, idx) => {
     const slotId = `ai-slot-${timestamp}-${idx + 1}`;
     const slotNumber = idx + 1;
-    const realtimeItem = realtimeItems[idx] || realtimeItems[0];
+    let realtimeItem = realtimeItems[idx] || realtimeItems[0];
 
     let storyData = null;
 
@@ -1208,21 +1265,40 @@ function assembleFinalSlots({
       const isCrossLingual = requestedLang !== 'hi';
       const isSubstantive = candHeadline.length >= 8 && candContent.length >= 35;
 
-      if (sim >= 0.15 || contentHasWireTokens || (isCrossLingual && isSubstantive) || isSubstantive) {
+      const hasValidImage = Boolean(realtimeItem?.imageUrl && !String(realtimeItem.imageUrl).includes('pollinations.ai'));
+      const slotBounds = calculateSlotWordBounds({
+        width: slotBlueprint.width,
+        height: slotBlueprint.height,
+        hasImage: hasValidImage,
+        imageWidth: slotBlueprint.imageWidth || 180,
+        imageHeight: slotBlueprint.imageHeight || 140,
+        headlineFontSize: slotBlueprint.headlineFontSize || 23,
+        subHeadlineFontSize: slotBlueprint.subHeadlineFontSize || 18,
+        summaryFontSize: slotBlueprint.summaryFontSize || 15
+      });
+
+      const isDupOnSamePage = pageUsedHeadlines.some(used => calculateStorySimilarity(used, candHeadline) >= 0.35);
+
+      if (!isDupOnSamePage && (sim >= 0.15 || contentHasWireTokens || (isCrossLingual && isSubstantive) || isSubstantive)) {
         const cleanH = stripAllMediaChannelNames(cleanDatelineBrackets(candHeadline));
         const distinctSub = ensureDistinctSubheadline(cleanH, stories[idx].subHeadline, requestedLang === 'en');
-        const targetWords = slotBlueprint.targetWordCount || Math.max(220, Math.round((slotBlueprint.width * slotBlueprint.height) / 450));
-        const denseContent = ensureTargetContentDensity(candContent, cleanH, targetWords, requestedLang === 'en');
+        const fittedContent = fitContentToSlotBounds(candContent, cleanH, slotBounds, requestedLang === 'en');
 
         storyData = {
           headline: cleanH,
           subHeadline: distinctSub,
           categoryBadge: stories[idx].categoryBadge || realtimeItem?.subtopic || slotBlueprint.categoryBadge,
-          content: stripAllMediaChannelNames(cleanDatelineBrackets(denseContent)),
+          content: stripAllMediaChannelNames(cleanDatelineBrackets(fittedContent)),
           photoPrompt: stories[idx].photoPrompt || `${realtimeItem?.headline || cleanH} editorial press photography`
         };
       } else {
-        // AI drifted into generic hallucination! Strictly reject it and use the real wire story!
+        // AI repeated an earlier slot or hallucinated — switch to next unused wire event!
+        const freshWire = unusedWireCandidates.find(cand =>
+          cand?.headline &&
+          !pageUsedHeadlines.some(used => calculateStorySimilarity(used, cand.headline) >= 0.35)
+        );
+        if (freshWire) realtimeItem = freshWire;
+
         storyData = synthesizeFallbackEditorialStory(
           realtimeItem,
           slotBlueprint,
@@ -1233,6 +1309,12 @@ function assembleFinalSlots({
         );
       }
     } else {
+      const freshWire = unusedWireCandidates.find(cand =>
+        cand?.headline &&
+        !pageUsedHeadlines.some(used => calculateStorySimilarity(used, cand.headline) >= 0.35)
+      );
+      if (freshWire) realtimeItem = freshWire;
+
       storyData = synthesizeFallbackEditorialStory(
         realtimeItem,
         slotBlueprint,
@@ -1244,6 +1326,8 @@ function assembleFinalSlots({
     }
 
     const cleanHeadline = stripAllMediaChannelNames(cleanDatelineBrackets(storyData.headline));
+    pageUsedHeadlines.push(cleanHeadline);
+    if (realtimeItem?.headline) pageUsedHeadlines.push(realtimeItem.headline);
     const cleanSubHeadline = stripAllMediaChannelNames(cleanDatelineBrackets(storyData.subHeadline));
     const cleanContent = stripAllMediaChannelNames(cleanDatelineBrackets(storyData.content));
 
@@ -1286,7 +1370,20 @@ function assembleFinalSlots({
       sourceRelativeTime: realtimeItem.relativeTime,
       sourceUrl: realtimeItem.link || realtimeItem.url || '',
       supportingFacts: realtimeItem.snippet || realtimeItem.content || '',
-      verificationStatus: realtimeItem.verificationStatus || 'VERIFIED_LIMITED'
+      verificationStatus: realtimeItem?.verificationStatus || 'VERIFIED_LIMITED',
+      importanceScore: Number(realtimeItem?.importanceScore) || 50,
+      marketBuzzCount: Number(realtimeItem?.marketBuzzCount) || 1,
+      trendMatched: realtimeItem?.trendMatched || '',
+      isLockedByAdmin: false,
+      sourceMetadata: JSON.stringify({
+        sourceHeadline: realtimeItem?.headline || '',
+        sourcePublisher: realtimeItem?.source || '',
+        sourcePubDate: realtimeItem?.pubDate || '',
+        sourceUrl: realtimeItem?.link || realtimeItem?.url || '',
+        importanceScore: Number(realtimeItem?.importanceScore) || 50,
+        marketBuzzCount: Number(realtimeItem?.marketBuzzCount) || 1,
+        trendMatched: realtimeItem?.trendMatched || ''
+      })
     };
   });
 
@@ -1351,7 +1448,8 @@ export async function generateFullPageNewspaper({
   editionCity = 'पटना',
   slotCount = null,
   date = null,
-  customApiKey = ''
+  customApiKey = '',
+  excludeHeadlines = []
 }) {
   const combinedUserText = (prompt || customPrompt || topic || '').trim();
   const requestedLang = detectRequestedLanguage(combinedUserText);
@@ -1365,30 +1463,40 @@ export async function generateFullPageNewspaper({
   const formattedDateHindi = formatHindiDateString(effectiveDate);
   const currentYear = new Date(effectiveDate).getFullYear();
 
-  // 1. Ingest real-time verified news from Google RSS, GDELT & Database matching target date
-  const realtimeItems = await getRealtimeNewsForEpaper({
+  // 1. Ingest real-time verified news from Google RSS, Trends, GDELT & Database matching strict IST cycle
+  const rawRealtimeItems = await getRealtimeNewsForEpaper({
     topic: effectiveTopic,
     customQuery: effectiveQuery,
     editionCity,
     targetDate: effectiveDate,
     requestedSlotCount: effectiveSlotCount,
-    limit: Math.max(12, Number(effectiveSlotCount) + 4)
+    limit: Math.max(18, Number(effectiveSlotCount) * 2 + 6)
   });
+
+  // Cross-page duplicate protection: exclude stories already used on earlier pages
+  const excludeList = Array.isArray(excludeHeadlines) ? excludeHeadlines.filter(Boolean) : [];
+  const realtimeItems = excludeList.length > 0
+    ? rawRealtimeItems.filter((item) =>
+        !excludeList.some((usedTitle) => calculateStorySimilarity(usedTitle, item.headline || '') >= 0.4)
+      )
+    : rawRealtimeItems;
 
   // Always enforce the exact slot count configured by Admin in the blueprint!
   const actualSlotCount = Math.max(1, Math.min(10, Number(effectiveSlotCount) || 7));
-  const isShortage = (!realtimeItems || realtimeItems.length < actualSlotCount);
+  const poolForSlots = realtimeItems.length >= actualSlotCount ? realtimeItems : rawRealtimeItems;
+  const isShortage = (!poolForSlots || poolForSlots.length < actualSlotCount);
 
   // If no live RSS items exist, provide rich seed wire items so Gemini generates authentic stories
-  const effectiveRealtimeItems = (realtimeItems && realtimeItems.length > 0)
-    ? realtimeItems
+  const effectiveRealtimeItems = (poolForSlots && poolForSlots.length > 0)
+    ? poolForSlots
     : Array.from({ length: actualSlotCount }, (_, i) => ({
         headline: `${effectiveTopic || editionCity} के प्रमुख घटनाक्रम व विश्लेषण ${i + 1}`,
         snippet: `${effectiveTopic || editionCity} क्षेत्र में विकास कार्य, प्रशासनिक गतिविधियां और जनसरोकार से जुड़े महत्वपूर्ण मुद्दे।`,
         source: 'वार्तिक ब्यूरो',
         pubDate: effectiveDate,
         relativeTime: 'आज',
-        verificationStatus: 'EDITORIAL_SYNTHESIS'
+        verificationStatus: 'EDITORIAL_SYNTHESIS',
+        importanceScore: 25
       }));
 
   // 2. Load broadsheet layout blueprint matching the exact requested slot count (guaranteed zero overlap)
@@ -1454,7 +1562,7 @@ export async function generateFullPageNewspaper({
     success: true,
     shortage: isShortage,
     requestedSlotCount: Number(effectiveSlotCount),
-    availableVerifiedStories: realtimeItems.length,
+    availableVerifiedStories: poolForSlots.length,
     topic: effectiveTopic,
     queryUsed: effectiveQuery,
     pageNumber: Number(pageNumber) || 1,
@@ -1465,8 +1573,59 @@ export async function generateFullPageNewspaper({
     language: requestedLang,
     slotCount: finalSlots.length,
     slots: finalSlots,
-    realtimeSourceCount: realtimeItems.length,
+    realtimeSourceCount: poolForSlots.length,
     generatedWith: aiGeneratedStories ? `${(activeCreds.provider || 'AI').toUpperCase()} (${activeCreds.model}) + Live Wires` : 'Real-time Newsroom Engine',
     verificationReport
   };
+}
+
+/**
+ * Generates/formats a single story slot cleanly using AI (or verified fallback synthesis)
+ * while preserving the target layout coordinates when upgrading an individual slot in a rolling cycle.
+ */
+export async function generateUpgradedSlotContent({
+  wireItem,
+  slotGeometry,
+  topic = '',
+  editionCity = 'पटना',
+  effectiveDate = null,
+  requestedLang = 'hi',
+  customApiKey = ''
+}) {
+  const targetDate = effectiveDate || getIstDateString();
+  const formattedDateHindi = formatHindiDateString(targetDate);
+  const currentYear = new Date(targetDate).getFullYear();
+
+  const activeCreds = await getActiveAiCredentials().catch(() => ({ enabled: false }));
+  const apiKey = (customApiKey || activeCreds?.apiKey || '').trim();
+  let aiStories = null;
+
+  if (activeCreds?.enabled && apiKey) {
+    aiStories = await tryUniversalPageGeneration({
+      apiKey,
+      topic: topic || wireItem.category || 'ताज़ा बड़ी खबर',
+      customPrompt: `${topic}: ${wireItem.headline}`,
+      editionCity,
+      effectiveDate: targetDate,
+      formattedDateHindi,
+      currentYear,
+      realtimeItems: [wireItem],
+      blueprintSlots: [slotGeometry]
+    }).catch(() => null);
+  }
+
+  const assembled = assembleFinalSlots({
+    blueprintSlots: [slotGeometry],
+    stories: aiStories,
+    realtimeItems: [wireItem],
+    topic,
+    editionCity,
+    formattedDateHindi,
+    currentYear,
+    requestedLang,
+    pageNumber: slotGeometry.pageNumber || 2,
+    preserveGeometry: true
+  });
+
+  return assembled[0] || null;
 }

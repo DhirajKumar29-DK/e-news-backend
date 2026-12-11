@@ -268,34 +268,50 @@ export const deleteAutomationJobHistory = async (req, res, next) => {
 
 export const triggerManualAutomation = async (req, res, next) => {
   try {
-    const { editionSlug, targetDate, apiKey } = req.body || {};
-    const { executeAutomatedEditionGeneration } = await import('./epaperBatchGenerator.service.js');
+    const { editionSlug, targetDate, apiKey, mode } = req.body || {};
+    const {
+      executeAutomatedEditionGeneration,
+      executeRollingCurationCycle
+    } = await import('./epaperBatchGenerator.service.js');
 
+    const runTargetFn = mode === 'rolling' ? executeRollingCurationCycle : executeAutomatedEditionGeneration;
     const isAsync = req.query.async === 'true';
 
     if (isAsync) {
-      executeAutomatedEditionGeneration({
+      runTargetFn({
         editionSlug: editionSlug || 'patna-main',
         targetDate: targetDate || null,
         manualTrigger: true,
         customApiKey: apiKey || ''
       }).catch(err => console.error('[triggerManualAutomation Background Error]:', err.message));
 
-      return sendSuccess(res, 'Automated newspaper edition generation triggered in background', {
-        status: 'GENERATING',
-        editionSlug: editionSlug || 'patna-main',
-        targetDate: targetDate || new Date().toISOString().split('T')[0]
-      });
+      return sendSuccess(
+        res,
+        mode === 'rolling'
+          ? 'Rolling 2-hour trending curation triggered in background'
+          : 'Automated newspaper edition generation triggered in background',
+        {
+          status: mode === 'rolling' ? 'CURATING' : 'GENERATING',
+          editionSlug: editionSlug || 'patna-main',
+          targetDate: targetDate || new Date().toISOString().split('T')[0]
+        }
+      );
     }
 
-    const result = await executeAutomatedEditionGeneration({
+    const result = await runTargetFn({
       editionSlug: editionSlug || 'patna-main',
       targetDate: targetDate || null,
       manualTrigger: true,
       customApiKey: apiKey || ''
     });
 
-    return sendSuccess(res, 'Automated newspaper edition generated successfully', result);
+    return sendSuccess(
+      res,
+      mode === 'rolling'
+        ? 'Rolling curation cycle completed successfully'
+        : 'Automated newspaper edition generated successfully',
+      result
+    );
   } catch (error) {
     console.error('[triggerManualAutomation] Error:', error);
     return res.status(500).json({ success: false, message: error.message });

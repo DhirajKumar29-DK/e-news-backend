@@ -21,5 +21,7 @@ export const env = {
   AI_SETTINGS_ENCRYPTION_KEY: process.env.AI_SETTINGS_ENCRYPTION_KEY || 'a807ff031e0346dd9d9dc9a2f8f7c2e2c49df9082fb30e0d7f3c8361ed59f4b0',
   VAPID_PUBLIC_KEY: process.env.VAPID_PUBLIC_KEY || 'BAcP7puTevytIAkMLQgIzbpzF-Clhevd2nKTbBLZLj35LFl6hoJ6Ed3EoBEtHT4rw5lGLuOxvNpi4qWZqCNx32U',
   VAPID_PRIVATE_KEY: process.env.VAPID_PRIVATE_KEY || 'qcRz2ZYe56WtVzkyJspR61I3jj1dJ63uO9sS4pQ3YHE',
-  VAPID_EMAIL: process.env.VAPID_EMAIL || 'mailto:support@vartiq.com'
+  VAPID_EMAIL: process.env.VAPID_EMAIL || 'mailto:support@vartiq.com',
+  GOOGLE_FACT_CHECK_API_KEY: process.env.GOOGLE_FACT_CHECK_API_KEY || '',
+  RELIEFWEB_APPNAME: process.env.RELIEFWEB_APPNAME || ''
 };

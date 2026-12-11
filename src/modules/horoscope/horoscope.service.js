@@ -1,47 +1,50 @@
 import { prisma } from '../../config/db.js';
+import { cacheWrap, invalidateCacheNamespace } from '../../config/cache.js';
 import { DEFAULT_ZODIAC_DATA } from './horoscope.defaultData.js';
 
 export async function getHoroscope(sign, period = 'DAILY') {
   const normSign = (sign || 'taurus').toLowerCase();
   const normPeriod = (period || 'DAILY').toUpperCase();
 
-  try {
-    const record = await prisma.horoscope.findUnique({
-      where: {
-        sign_period: {
-          sign: normSign,
-          period: normPeriod
+  return cacheWrap('horoscope', `${normSign}:${normPeriod}`, 300, async () => {
+    try {
+      const record = await prisma.horoscope.findUnique({
+        where: {
+          sign_period: {
+            sign: normSign,
+            period: normPeriod
+          }
         }
+      });
+
+      if (record) {
+        return { ...record, iconUrl: record.hindiName || null };
       }
-    });
-
-    if (record) {
-      return { ...record, iconUrl: record.hindiName || null };
+    } catch (err) {
+      console.warn('Error fetching horoscope from DB, using fallback:', err.message);
     }
-  } catch (err) {
-    console.error('Error fetching horoscope from DB, using fallback:', err.message);
-  }
 
-  // Fallback to default
-  const defaultSign = DEFAULT_ZODIAC_DATA[normSign] || DEFAULT_ZODIAC_DATA.taurus;
-  return {
-    id: `default-${normSign}-${normPeriod}`,
-    sign: defaultSign.sign,
-    signName: defaultSign.signName,
-    hindiName: defaultSign.hindiName,
-    iconUrl: defaultSign.hindiName && defaultSign.hindiName.startsWith('http') ? defaultSign.hindiName : null,
-    dateRange: defaultSign.dateRange,
-    period: normPeriod,
-    luckyColour: defaultSign.luckyColour,
-    luckyGemstone: defaultSign.luckyGemstone,
-    luckyDay: defaultSign.luckyDay,
-    luckyNumber: defaultSign.luckyNumber,
-    rulingPlanet: defaultSign.rulingPlanet,
-    compatibleSign: defaultSign.compatibleSign,
-    prediction: defaultSign.predictions[normPeriod] || defaultSign.predictions.DAILY,
-    remedy: defaultSign.remedy,
-    date: new Date().toISOString().split('T')[0]
-  };
+    // Fallback to default
+    const defaultSign = DEFAULT_ZODIAC_DATA[normSign] || DEFAULT_ZODIAC_DATA.taurus;
+    return {
+      id: `default-${normSign}-${normPeriod}`,
+      sign: defaultSign.sign,
+      signName: defaultSign.signName,
+      hindiName: defaultSign.hindiName,
+      iconUrl: defaultSign.hindiName && defaultSign.hindiName.startsWith('http') ? defaultSign.hindiName : null,
+      dateRange: defaultSign.dateRange,
+      period: normPeriod,
+      luckyColour: defaultSign.luckyColour,
+      luckyGemstone: defaultSign.luckyGemstone,
+      luckyDay: defaultSign.luckyDay,
+      luckyNumber: defaultSign.luckyNumber,
+      rulingPlanet: defaultSign.rulingPlanet,
+      compatibleSign: defaultSign.compatibleSign,
+      prediction: defaultSign.predictions[normPeriod] || defaultSign.predictions.DAILY,
+      remedy: defaultSign.remedy,
+      date: new Date().toISOString().split('T')[0]
+    };
+  });
 }
 
 export async function getAllHoroscopes(period = 'DAILY') {
@@ -102,6 +105,7 @@ export async function upsertHoroscope(data) {
     }
   }
 
+  await invalidateCacheNamespace('horoscope');
   return { ...record, iconUrl: record.hindiName || null };
 }
 

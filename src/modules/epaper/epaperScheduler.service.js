@@ -5,7 +5,12 @@
  */
 
 import { prisma } from '../../config/db.js';
-import { executeAutomatedEditionGeneration } from './epaperBatchGenerator.service.js';
+import {
+  executeAutomatedEditionGeneration,
+  executeRollingCurationCycle,
+  finalizeMorningEditionPublish
+} from './epaperBatchGenerator.service.js';
+import { getIstDateString } from './realtimeNews.service.js';
 
 let schedulerInterval = null;
 let isChecking = false;
@@ -54,6 +59,25 @@ export function getTargetDateForEdition(scheduleTime = '05:00') {
 }
 
 /**
+ * Rolling Morning Edition Date Calculator:
+ * - After today's morning publish time (timeStr > scheduleTime), collects news for TOMORROW'S edition.
+ * - Between midnight and morning publish time (timeStr <= scheduleTime), curates & publishes TODAY'S edition.
+ */
+export function getRollingEditionTargetDate(scheduleTime = '06:00') {
+  const { timeStr, dateStr } = getCurrentIndiaDateTime();
+  if (timeStr > scheduleTime) {
+    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    return getIstDateString(tomorrow);
+  }
+  return dateStr;
+}
+
+function toMinutesOfDay(hhmm = '06:00') {
+  const [h, m] = String(hhmm).split(':').map((n) => parseInt(n, 10) || 0);
+  return h * 60 + m;
+}
+
+/**
  * Check active configurations and trigger generation if scheduled time matches or run was missed.
  * Returns a summary of actions taken for diagnostics / manual tick API.
  */
@@ -84,29 +108,32 @@ export async function checkAndTriggerScheduledEpaperJobs() {
 
     for (const config of activeConfigs) {
       const editionSlug = config.editionSlug || 'patna-main';
-      const scheduleTime = config.scheduleTime || '05:00';
-      const { targetDate } = getTargetDateForEdition(scheduleTime);
+      const scheduleTime = config.scheduleTime || '06:00';
+      const isRolling = config.rollingCurationEnabled !== false;
+      const intervalHours = Math.max(1, Math.min(12, Number(config.curationIntervalHours) || 2));
 
-      // 1. Check if an issue or completed/generating job already exists for the target date
-      const existingJobToday = await prisma.epaperScheduleJobLog.findFirst({
+      const targetDate = isRolling
+        ? getRollingEditionTargetDate(scheduleTime)
+        : getTargetDateForEdition(scheduleTime).targetDate;
+
+      const activeRun = await prisma.epaperScheduleJobLog.findFirst({
         where: {
           editionSlug,
           targetDate,
-          status: { in: ['AWAITING_APPROVAL', 'PUBLISHED', 'GENERATING'] }
+          status: { in: ['GENERATING', 'CURATING', 'SAVING'] }
         }
       });
 
-      if (existingJobToday) {
+      if (activeRun) {
         results.push({
           editionSlug,
           targetDate,
           status: 'SKIPPED',
-          reason: `Job already exists with status: ${existingJobToday.status}`
+          reason: `Job currently active (${activeRun.status})`
         });
         continue;
       }
 
-      // Check if PaperIssue already exists in DB for this target date
       const existingIssue = await prisma.paperIssue.findFirst({
         where: {
           edition: { slug: editionSlug },
@@ -117,64 +144,123 @@ export async function checkAndTriggerScheduledEpaperJobs() {
           pages: {
             where: { deletedAt: null },
             include: {
-              slots: {
-                where: { deletedAt: null }
-              }
+              slots: { where: { deletedAt: null } }
             }
           }
         }
       });
 
-      if (existingIssue) {
-        if (existingIssue.status === 'PUBLISHED') {
-          results.push({
-            editionSlug,
-            targetDate,
-            status: 'SKIPPED',
-            reason: `PaperIssue is already PUBLISHED for ${targetDate}`
-          });
-          continue;
-        }
-
-        // Only skip if the issue already has full pages matching blueprint and populated slots
-        const totalSlotsCount = existingIssue.pages.reduce((acc, p) => acc + (p.slots?.length || 0), 0);
-        const blueprintCount = config.blueprints?.length || 8;
-        if (existingIssue.pages.length >= blueprintCount && totalSlotsCount >= blueprintCount * 2) {
-          results.push({
-            editionSlug,
-            targetDate,
-            status: 'SKIPPED',
-            reason: `PaperIssue already fully generated with ${existingIssue.pages.length} pages and ${totalSlotsCount} slots`
-          });
-          continue;
-        }
+      if (existingIssue && existingIssue.status === 'PUBLISHED') {
+        results.push({
+          editionSlug,
+          targetDate,
+          status: 'SKIPPED',
+          reason: `PaperIssue is already PUBLISHED for ${targetDate}`
+        });
+        continue;
       }
 
-      // 2. Trigger Evaluation:
-      // STRICT POLICY: ONLY trigger at the EXACT configured schedule time (e.g. 05:00 === 05:00).
-      // Never trigger automatic recovery on page refresh, run deletion, or arbitrary times of day.
-      // Any off-schedule generation must be triggered manually via the "Generate Edition" button.
-      const isExactTime = timeStr === scheduleTime;
+      const isExactPublishTime = timeStr === scheduleTime;
 
-      if (isExactTime) {
+      if (isRolling) {
+        // 1. Morning Publish Gate at exact configured publish time
+        if (isExactPublishTime) {
+          console.log(`[EpaperScheduler] Scheduled Publish triggered for "${editionSlug}" (${targetDate}) at ${scheduleTime} IST.`);
+          results.push({
+            editionSlug,
+            targetDate,
+            status: 'TRIGGERED_SCHEDULED_PUBLISH',
+            reason: `Scheduled Publish Time (${scheduleTime} IST)`
+          });
+          finalizeMorningEditionPublish({ editionSlug, targetDate }).catch((err) => {
+            console.error(`[EpaperScheduler] Scheduled publish error for ${editionSlug}:`, err.message);
+          });
+          continue;
+        }
+
+        // 2. Every-N-Hours News Auto-Update & Smart Upgrade
+        const nowMins = toMinutesOfDay(timeStr);
+        const pubMins = toMinutesOfDay(scheduleTime);
+        const minsBeforePublish = (pubMins - nowMins + 1440) % 1440;
+        if (minsBeforePublish > 0 && minsBeforePublish <= 5) {
+          results.push({
+            editionSlug,
+            targetDate,
+            status: 'WAITING_FOR_SCHEDULED_PUBLISH',
+            reason: `Within 5 minutes of Publish Time (${scheduleTime} IST)`
+          });
+          continue;
+        }
+
+        const intervalMs = intervalHours * 60 * 60 * 1000;
+        const lastCuratedMs = config.lastCuratedAt ? new Date(config.lastCuratedAt).getTime() : 0;
+        const isIntervalDue = !lastCuratedMs || (Date.now() - lastCuratedMs >= intervalMs);
+
+        if (isIntervalDue) {
+          console.log(`[EpaperScheduler] 🔄 Triggering ${intervalHours}h Rolling Curation for "${editionSlug}" -> Draft ${targetDate}`);
+          results.push({
+            editionSlug,
+            targetDate,
+            status: 'TRIGGERED_ROLLING_CURATION',
+            reason: `Every ${intervalHours}h Trending & Breaking Collection`
+          });
+          executeRollingCurationCycle({
+            editionSlug,
+            targetDate,
+            manualTrigger: false
+          }).catch((err) => {
+            console.error(`[EpaperScheduler] Rolling curation error for ${editionSlug}:`, err.message);
+          });
+        } else {
+          const nextInMins = Math.max(1, Math.ceil((intervalMs - (Date.now() - lastCuratedMs)) / 60000));
+          results.push({
+            editionSlug,
+            targetDate,
+            status: 'PENDING_NEXT_CURATION',
+            reason: `Next ${intervalHours}h trending check in ${nextInMins} min (Publish at ${scheduleTime} IST)`
+          });
+        }
+        continue;
+      }
+
+      // Legacy Once-Daily Mode
+      const existingCompletedToday = await prisma.epaperScheduleJobLog.findFirst({
+        where: {
+          editionSlug,
+          targetDate,
+          status: { in: ['AWAITING_APPROVAL', 'PUBLISHED'] }
+        }
+      });
+
+      const totalSlotsCount = existingIssue
+        ? existingIssue.pages.reduce((acc, p) => acc + (p.slots?.length || 0), 0)
+        : 0;
+      const blueprintCount = config.blueprints?.length || 8;
+      if (existingCompletedToday || (existingIssue && existingIssue.pages.length >= blueprintCount && totalSlotsCount >= blueprintCount * 2)) {
+        results.push({
+          editionSlug,
+          targetDate,
+          status: 'SKIPPED',
+          reason: `Daily edition already generated for ${targetDate}`
+        });
+        continue;
+      }
+
+      if (isExactPublishTime) {
         const triggerReason = `Exact Time Match (${scheduleTime})`;
-
-        console.log(`[EpaperScheduler] 🚀 Triggering automated generation for "${editionSlug}" on ${targetDate} (${triggerReason}).`);
-
+        console.log(`[EpaperScheduler] 🚀 Triggering daily generation for "${editionSlug}" on ${targetDate} (${triggerReason}).`);
         results.push({
           editionSlug,
           targetDate,
           status: 'TRIGGERED',
           reason: triggerReason
         });
-
-        // Execute in background without awaiting to avoid blocking scheduler tick
         executeAutomatedEditionGeneration({
           editionSlug,
           targetDate,
           manualTrigger: false
         }).catch((err) => {
-          console.error(`[EpaperScheduler] Failed to execute generation for ${editionSlug}:`, err.message);
+          console.error(`[EpaperScheduler] Failed daily generation for ${editionSlug}:`, err.message);
         });
       } else {
         results.push({
@@ -205,12 +291,24 @@ export async function checkAndTriggerScheduledEpaperJobs() {
 /**
  * Start the background scheduler daemon
  */
-export function startEpaperScheduler() {
+export async function startEpaperScheduler() {
   if (schedulerInterval) {
     return; // Already started
   }
 
   console.log('⏰ [EpaperScheduler] Background scheduler initialized. Monitoring Asia/Kolkata daily publication schedules.');
+
+  // On clean server boot, no in-memory generation jobs exist yet; reconcile any orphaned rows from prior crash/restart.
+  prisma.epaperScheduleJobLog.updateMany({
+    where: {
+      status: { in: ['GENERATING', 'CURATING', 'SAVING'] }
+    },
+    data: {
+      status: 'INTERRUPTED',
+      completedAt: new Date(),
+      errorMessage: 'Server restarted while this run was in progress.'
+    }
+  }).catch((err) => console.warn('[EpaperScheduler] Boot job cleanup note:', err.message));
 
   // Initial check 5s after boot (for missed run recovery)
   setTimeout(() => {

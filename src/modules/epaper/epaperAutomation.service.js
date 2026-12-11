@@ -173,6 +173,8 @@ export async function getOrCreateAutomationConfig(editionSlug = 'patna-main') {
         targetCity: editionCity,
         totalPages: tailoredBlueprints.length,
         autoPublish: false,
+        rollingCurationEnabled: true,
+        curationIntervalHours: 2,
         blueprints: {
           create: tailoredBlueprints.map(bp => ({
             pageNumber: bp.pageNumber,
@@ -210,10 +212,16 @@ export async function updateAutomationConfig(editionSlug = 'patna-main', updateD
     timezone,
     targetCity,
     autoPublish,
+    rollingCurationEnabled,
+    curationIntervalHours,
     blueprints = []
   } = updateData;
 
   const existingConfig = await getOrCreateAutomationConfig(editionSlug);
+
+  const parsedInterval = curationIntervalHours !== undefined
+    ? Math.min(12, Math.max(1, Number(curationIntervalHours) || 2))
+    : undefined;
 
   const updatedConfig = await prisma.epaperAutomationConfig.update({
     where: { id: existingConfig.id },
@@ -223,6 +231,8 @@ export async function updateAutomationConfig(editionSlug = 'patna-main', updateD
       ...(timezone ? { timezone: String(timezone).trim() } : {}),
       ...(targetCity ? { targetCity: String(targetCity).trim() } : {}),
       ...(typeof autoPublish === 'boolean' ? { autoPublish } : {}),
+      ...(typeof rollingCurationEnabled === 'boolean' ? { rollingCurationEnabled } : {}),
+      ...(parsedInterval !== undefined ? { curationIntervalHours: parsedInterval } : {}),
       ...(Array.isArray(blueprints) && blueprints.length > 0 ? { totalPages: blueprints.length } : {})
     }
   });
@@ -260,25 +270,25 @@ export async function updateAutomationConfig(editionSlug = 'patna-main', updateD
  * Includes Auto-Watchdog: Detects and resolves stale jobs stuck in 'GENERATING' >15 mins
  */
 export async function getAutomationJobHistory(editionSlug = 'patna-main', limit = 20) {
-  // Auto-Watchdog: Auto-detect interrupted/zombie jobs older than 15 minutes
-  const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
+  // Auto-Watchdog: Auto-detect interrupted/zombie jobs inactive for > 5 minutes
+  const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
   try {
     const staleJobs = await prisma.epaperScheduleJobLog.findMany({
       where: {
         editionSlug,
-        status: 'GENERATING',
-        startedAt: { lt: fifteenMinutesAgo }
+        status: { in: ['GENERATING', 'CURATING', 'SAVING'] },
+        updatedAt: { lt: fiveMinutesAgo }
       }
     });
 
     for (const job of staleJobs) {
-      const updatedLog = (job.executionLog || '') + `\n[WATCHDOG] Execution was interrupted unexpectedly on Page ${job.pagesGenerated}/${job.totalPages} due to server process shutdown or restart. Status marked as INTERRUPTED.`;
+      const updatedLog = (job.executionLog || '') + `\n[WATCHDOG] Stopped before completion on Page ${job.pagesGenerated}/${job.totalPages} (server restarted or process stopped).`;
       await prisma.epaperScheduleJobLog.update({
         where: { id: job.id },
         data: {
           status: 'INTERRUPTED',
           completedAt: job.completedAt || new Date(),
-          errorMessage: `Execution interrupted unexpectedly on Page ${job.pagesGenerated}/${job.totalPages} (Server process stopped).`,
+          errorMessage: `Stopped before completion on Page ${job.pagesGenerated}/${job.totalPages} (Server restarted).`,
           executionLog: updatedLog
         }
       });
@@ -304,13 +314,26 @@ export async function deleteAutomationJobLog(jobLogId, { deleteIssue = false } =
   await prisma.epaperScheduleJobLog.delete({ where: { id: jobLogId } });
 
   if (deleteIssue && log.targetDate) {
-    const targetDateObj = new Date(`${log.targetDate}T00:00:00.000Z`);
-    await prisma.paperIssue.deleteMany({
+    // Only clear the draft PaperIssue if no other completed run owns this date,
+    // and never wipe an already-PUBLISHED live issue from a history cleanup click.
+    const remainingCompletedRun = await prisma.epaperScheduleJobLog.findFirst({
       where: {
-        edition: { slug: log.editionSlug },
-        publishDate: targetDateObj
+        editionSlug: log.editionSlug,
+        targetDate: log.targetDate,
+        status: { in: ['AWAITING_APPROVAL', 'PUBLISHED'] }
       }
     });
+
+    if (!remainingCompletedRun) {
+      const targetDateObj = new Date(`${log.targetDate}T00:00:00.000Z`);
+      await prisma.paperIssue.deleteMany({
+        where: {
+          edition: { slug: log.editionSlug },
+          publishDate: targetDateObj,
+          status: { not: 'PUBLISHED' }
+        }
+      });
+    }
   }
   return true;
 }

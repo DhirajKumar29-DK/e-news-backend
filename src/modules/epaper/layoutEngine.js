@@ -15,6 +15,38 @@ export const BROADSHEET_CONFIG = {
   FOOTER_OFFSET: 60
 };
 
+/**
+ * Computes exact readable Hindi/English word bounds that fit cleanly inside a slot box
+ * after subtracting headline, subheadline, padding, and image footprint.
+ */
+export function calculateSlotWordBounds({
+  width = 400,
+  height = 250,
+  hasImage = false,
+  imageWidth = 180,
+  imageHeight = 140,
+  headlineFontSize = 23,
+  subHeadlineFontSize = 18,
+  summaryFontSize = 15
+} = {}) {
+  const w = Math.max(120, Number(width) || 400);
+  const h = Math.max(120, Number(height) || 250);
+  const headerReserve = Math.round(
+    28 + (Number(headlineFontSize) || 23) * 2.6 + (Number(subHeadlineFontSize) || 18) * 2.3
+  );
+  const bodyW = Math.max(100, w - 20);
+  const bodyH = Math.max(55, h - headerReserve);
+  const imgArea = hasImage
+    ? (Math.min(bodyW, Number(imageWidth) || 180) + 12) * ((Number(imageHeight) || 140) + 16)
+    : 0;
+  const usableBodyArea = Math.max(22000, bodyW * bodyH - imgArea);
+  const fontScale = Math.pow((Number(summaryFontSize) || 15) / 15, 2);
+  const target = Math.max(30, Math.min(680, Math.round(usableBodyArea / (1050 * fontScale))));
+  const minWords = Math.max(24, Math.round(target * 0.82));
+  const maxWords = Math.max(minWords + 10, Math.round(target * 1.12));
+  return { target, minWords, maxWords };
+}
+
 export function get1SlotLayout(pageNumber = 1) {
   const isPage1 = Number(pageNumber) === 1;
   const topY = isPage1 ? BROADSHEET_CONFIG.PAGE_1_TOP_OFFSET : BROADSHEET_CONFIG.PAGE_N_TOP_OFFSET;
@@ -1517,6 +1549,18 @@ export function generateContentAwareLayout({ stories = [], pageNumber = 1, slotC
         imgH = 120;
       }
 
+      const hasImg = Boolean(story.imageUrl || story.image);
+      const wordBounds = calculateSlotWordBounds({
+        width: slotW,
+        height: rowH,
+        hasImage: hasImg,
+        imageWidth: imgW,
+        imageHeight: imgH,
+        headlineFontSize: isLead ? 28 : (rowH > 500 ? 24 : 22),
+        subHeadlineFontSize: isLead ? 19 : 17,
+        summaryFontSize: 15
+      });
+
       resultSlots.push({
         slotIndex: gIdx,
         slotBadge: `Slot ${gIdx + 1}`,
@@ -1536,7 +1580,9 @@ export function generateContentAwareLayout({ stories = [], pageNumber = 1, slotC
         headlineFontSize: isLead ? 28 : (rowH > 500 ? 24 : 22),
         subHeadlineFontSize: isLead ? 19 : 17,
         summaryFontSize: 15,
-        targetWordCount: Math.round((slotW * rowH) / 450),
+        targetWordCount: wordBounds.target,
+        minWordCount: wordBounds.minWords,
+        maxWordCount: wordBounds.maxWords,
         editorialRole: isLead ? 'GRAND_LEAD' : `ROW_${rIdx + 1}_COL_${cIdx + 1}`
       });
 
@@ -1595,10 +1641,28 @@ export function getBroadsheetBlueprint({ slotCount = 7, pageNumber = 1, stories 
   }
 
   // Standardize professional typography: Heading=23px (Lead 28px), Subheading=19px, Content=15px
-  return rawSlots.map((s, idx) => ({
-    ...s,
-    headlineFontSize: idx === 0 && count > 1 ? (s.headlineFontSize || 28) : 23,
-    subHeadlineFontSize: 19,
-    summaryFontSize: 15
-  }));
+  return rawSlots.map((s, idx) => {
+    const hlSize = idx === 0 && count > 1 ? (s.headlineFontSize || 28) : 23;
+    const subSize = 19;
+    const sumSize = 15;
+    const bounds = calculateSlotWordBounds({
+      width: s.width,
+      height: s.height,
+      hasImage: false,
+      imageWidth: s.imageWidth,
+      imageHeight: s.imageHeight,
+      headlineFontSize: hlSize,
+      subHeadlineFontSize: subSize,
+      summaryFontSize: sumSize
+    });
+    return {
+      ...s,
+      headlineFontSize: hlSize,
+      subHeadlineFontSize: subSize,
+      summaryFontSize: sumSize,
+      targetWordCount: bounds.target,
+      minWordCount: bounds.minWords,
+      maxWordCount: bounds.maxWords
+    };
+  });
 }

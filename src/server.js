@@ -38,6 +38,16 @@ const startServer = async () => {
       }
     }, 6000);
 
+    // Background Redis + BullMQ Semi-Automatic News Aggregation Worker
+    setTimeout(async () => {
+      try {
+        const { startNewsQueueSystem } = await import('./modules/newsAggregator/newsQueue.service.js');
+        await startNewsQueueSystem();
+      } catch (e) {
+        console.warn('[NewsQueue] Startup notice:', e.message);
+      }
+    }, 7000);
+
     setInterval(async () => {
       try {
         const { syncYouTubeVideos } = await import('./modules/video/youtubeSync.service.js');
